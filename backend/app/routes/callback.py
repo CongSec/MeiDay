@@ -12,6 +12,8 @@
     project 缺省时行为与旧版完全一致，只发邮件不建任务；
   - dst 非法或发送失败：给账号配置的收件邮箱发一封「报错回显」邮件；
     回显邮件发送失败则仅记录日志，不重试、不影响响应。
+  - POST 请求里 title/content/dst/project 也可以写在 URL 查询串上（请求体优先、
+    查询串兜底）。这样「project 拼在 URL、正文放 JSON 体」的老写法无需改造即可建任务。
 
 字段别名归一化（外部系统字段名可不同，无需改造对方）：
   - content 也认 body/text/message/msg/description/summary/detail/data/payload 等；
@@ -30,6 +32,7 @@
 
 import json
 import secrets
+import urllib.parse
 from email.utils import parseaddr
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -157,22 +160,41 @@ def _payload_fallback(data) -> str:
     return _clip(text, 1500)
 
 
-def _extract_callback_params(data, *, fallback_content: bool = True) -> tuple[str, str, str, str]:
+def _extract_callback_params(
+    data,
+    *,
+    fallback_content: bool = True,
+    extra_query: dict | None = None,
+) -> tuple[str, str, str, str]:
     """从请求体/查询参数中按别名提取 (title, content, dst, project)。
 
     - 请求体本身是字符串（如 JSON 字符串 body）：直接当作正文；
     - POST 默认开启兜底（方案3）：未命中 content 且请求体非空时，整个请求体序列化作为正文；
     - GET 关闭兜底（查询参数不该整包进正文），仍支持别名提取；
+    - extra_query：URL 查询串参数。POST 请求里这些参数同样参与提取（请求体优先，
+      查询串兜底），使「project 等字段放 URL、正文放请求体」的旧写法继续可用；
     - project 为空表示「只要邮件通知」的旧行为，不建任务。
     """
     if isinstance(data, str):
-        return "", data, "", ""
+        # 整包即正文：但仍允许从 URL 查询串补齐 title/dst/project，避免「正文放 body、
+        # 其余字段放 URL」的组合被吞掉
+        query = extra_query or {}
+        return (
+            _first_string(query, _TITLE_KEYS),
+            data,
+            _first_string(query, _DST_KEYS),
+            _first_string(query, _PROJECT_KEYS).strip(),
+        )
     if not isinstance(data, dict):
-        return "", "", "", ""
-    title = _first_string(data, _TITLE_KEYS)
-    content = _first_string(data, _CONTENT_KEYS)
-    dst = _first_string(data, _DST_KEYS)
-    project = _first_string(data, _PROJECT_KEYS).strip()
+        data = {}
+    query = extra_query or {}
+    # 请求体优先：同一字段两处都传时以请求体为准；请求体没有的字段再从查询串取
+    title = _first_string(data, _TITLE_KEYS) or _first_string(query, _TITLE_KEYS)
+    content = _first_string(data, _CONTENT_KEYS) or _first_string(query, _CONTENT_KEYS)
+    dst = _first_string(data, _DST_KEYS) or _first_string(query, _DST_KEYS)
+    project = (
+        _first_string(data, _PROJECT_KEYS) or _first_string(query, _PROJECT_KEYS)
+    ).strip()
     if fallback_content and not content and data:
         content = _payload_fallback(data)
     return title, content, dst, project
@@ -193,12 +215,20 @@ async def _parse_post_body(request: Request) -> "dict | str":
     """POST 请求体解析：兼容 JSON body 与表单（application/x-www-form-urlencoded）。
 
     JSON 顶层可能是对象、字符串（整包即正文）或其它标量，原样返回，交给 _extract_callback_params 归一化。
+    表单：urlencoded 用标准库直接解析（不依赖 python-multipart，线上环境没装也能生效）；
+    multipart/form-data 才走 request.form()（需要 python-multipart，缺失时降级为空字典）。
     """
     ctype = (request.headers.get("content-type") or "").lower()
     try:
         if "application/json" in ctype:
             data = await request.json()
             return data if isinstance(data, (dict, str)) else {}
+        if "application/x-www-form-urlencoded" in ctype:
+            raw = await request.body()
+            parsed = urllib.parse.parse_qs(
+                raw.decode("utf-8", "replace"), keep_blank_values=True
+            )
+            return {k: v[0] if v else "" for k, v in parsed.items()}
         form = await request.form()
         return {k: str(v) for k, v in form.items()}
     except Exception:
@@ -416,12 +446,16 @@ async def callback_post(
     id: str = Query(default=""),
 ):
     """公开回调入口（POST）：id 可放 URL（?id=）或请求体（JSON/表单，URL 优先）；
-    title/content/dst/project 从请求体提取，支持常见字段别名（如 body/text/message/subject/project_name），
-    可自动下探嵌套对象；未命中内容字段时兜底为整个请求体文本（方案3）。
+    title/content/dst/project 优先从请求体提取，也认 URL 查询串（请求体优先）——
+    外部系统常把 project 等简单字段拼在 URL、正文放请求体，这种写法同样生效。
+    支持常见字段别名（如 body/text/message/subject/project_name），可自动下探嵌套对象；
+    未命中内容字段时兜底为整个请求体文本（方案3）。
     带 project 时在发信之后额外投递一条远程任务。"""
     data = await _parse_post_body(request)
     body_id = str(data.get("id", "")) if isinstance(data, dict) else ""
-    title, content, dst, project = _extract_callback_params(data)
+    # 查询串参数：只取出与回调字段相关的键参与归一化（含 id 也没关系，提取时不会被误用）
+    query = dict(request.query_params)
+    title, content, dst, project = _extract_callback_params(data, extra_query=query)
     return await _handle_callback(
         request,
         "POST",
