@@ -525,3 +525,51 @@ export function displayReminderTimeForRepeat(
   }
   return last === rtDate ? reminderTime : `${last}${reminderTime.slice(10)}`
 }
+
+/**
+ * 卡片显示层：重复任务的「下一次出现日」（YYYY-MM-DD）；没有下一期返回 ''。
+ * 纯显示计算，不改任务数据。
+ *  ① 今天若是尚未单日处理的重复日 → 今天（今天这一期就是"下一次"）；
+ *  ② 今天不是重复日 → 自相位锚点逐期推进，取第一个严格晚于今天的重复日；
+ *  ③ 跳过已单日处理（提前完成 / 提前入舱）的重复日，与生成下一期模板的口径一致；
+ *  ④ 超出 rule.endAfter 或规则已用尽（dates 用完 / 无合法下一个）→ 视为没有下一期。
+ *
+ * 相位锚点必须是「一个真实出现日」：新模型用 rule.start；老数据回退到原提醒日（它本身即一次出现）；
+ * 两者都没有才退回今天。若直接以今天为锚点，每月/每年 interval>1 的相位会漂到错的月份。
+ * 同理不用 currentOrNextOccurrence：它对 dates 用尽会回退成 today，且不看 endAfter。
+ */
+export function nextOccurrenceForCard(task: Task, today: string): string {
+  const rule = task.repeat
+  if (!rule) return ''
+  const anchor = rule.start || (task.reminderTime ? dateKeyOf(task.reminderTime) : today)
+  const processed: Record<string, string> = { ...(task.repeatProcessed ?? {}) }
+  // 兜底：完成当期的那张卡可能只带 repeatDoneDay，而没有写进 repeatProcessed
+  if (task.repeatDoneDay && task.status === 'completed' && !processed[task.repeatDoneDay]) {
+    processed[task.repeatDoneDay] = 'completed'
+  }
+
+  let d: string | null
+  if (isRepeatDay(rule, anchor, today)) {
+    // 今天就是重复日：这一期未被单日处理 → 显示今天；已完成 / 已入舱 → 顺延到下一期
+    d = processed[today] ? nextRepeatDate(rule, today) : today
+  } else if (anchor > today) {
+    // 首现日在未来：下一次出现就是首现日
+    d = anchor
+  } else {
+    // 今天不是重复日：自锚点逐期推进，取第一个严格晚于今天的重复日（相位与锚点保持一致）
+    d = null
+    let cur = anchor
+    for (let i = 0; i < 20000; i++) {
+      const nxt = nextRepeatDate(rule, cur)
+      if (!nxt) break
+      if (nxt > today) { d = nxt; break }
+      cur = nxt
+    }
+  }
+  if (!d) return ''
+  d = skipProcessedRepeatDays(rule, d, processed)
+  if (!d) return ''
+  // 结束日期之后不再生成：视为没有下一期
+  if (rule.endAfter && d > rule.endAfter) return ''
+  return d
+}

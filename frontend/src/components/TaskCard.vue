@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { useNow } from '@/composables/useNow'
 import { dateKeyOf, formatTodayTitle, todayKey } from '@/utils/time'
-import { formatRepeat, isNewStyleRepeat, displayReminderTimeForRepeat } from '@/utils/repeat'
+import { formatRepeat, isNewStyleRepeat, displayReminderTimeForRepeat, nextOccurrenceForCard } from '@/utils/repeat'
 import type { Project, Subtask, Task } from '@/types'
 import { VueDraggable } from 'vue-draggable-plus'
 import { getDragOptions, setDragging, startPointerTrack, stopPointerTrack, trackDropPointer, lastDropPointer } from '@/utils/drag'
@@ -126,6 +126,23 @@ function timeStr(t: string) {
 function reminderDisplay(t: string | null): string {
   return displayReminderTimeForRepeat(t, props.task.repeat, props.task.status) ?? ''
 }
+
+/** 今日日期键：读取全局时钟作为依赖，跨零点（00:00）后本行显示自动重算 */
+const todayK = computed(() => {
+  void now.value
+  return todayKey()
+})
+
+/** 重复任务的「下一次出现日」显示文本：
+ *  取值口径（今天即重复日→今天；否则下一个重复日；跳过已单日处理；无下一期为空）
+ *  全部实现在 utils/repeat.ts 的 nextOccurrenceForCard（纯函数，便于单测与复用）。
+ *  同年只写「月-日」（12-05），跨年补年份（2027-03-01），避免每年重复被误看成下周；
+ *  算不出下一期返回 '' → 模板里整行不渲染。 */
+const nextOccurrenceText = computed(() => {
+  const d = nextOccurrenceForCard(props.task, todayK.value)
+  if (!d) return ''
+  return d.slice(0, 4) === todayK.value.slice(0, 4) ? d.slice(5) : d
+})
 
 function dateStr(t: string) {
   return t.slice(5, 10)
@@ -258,7 +275,7 @@ function onSubDragEnd() {
           </div>
         </div>
       </div>
-      <!-- 最右侧竖列（高度由内容决定、项间无空隙紧凑排列）：提醒贴顶；右侧列为最高内容时末行自然贴底；开始/截止精确到时分；重复只显示图标 -->
+      <!-- 最右侧竖列（高度由内容决定、项间无空隙紧凑排列）：提醒贴顶；右侧列为最高内容时末行自然贴底；开始/截止精确到时分；重复图标与其右侧的下一次出现日单独成行，附件徽标在其下方 -->
       <div v-if="rightMetaVisible" class="shrink-0 self-stretch flex flex-col items-end min-w-0 text-[11px] text-slate-400">
         <span v-if="task.reminderTime" class="inline-flex items-center gap-1" title="提醒时间">
           <AppIcon name="bell" :size="12" />{{ timeStr(reminderDisplay(task.reminderTime)) }}
@@ -269,9 +286,9 @@ function onSubDragEnd() {
         <span v-if="task.endTime" class="inline-flex items-center gap-1" title="截止时间">
           <AppIcon name="clock" :size="12" />{{ timeStr(task.endTime) }}
         </span>
-        <span v-if="task.repeat || (task.attachments?.length ?? 0) > 0" class="inline-flex items-center gap-2">
+        <!-- 重复图标独占一行，下一次出现日紧贴其右侧；附件徽标另起一行（在该行下方） -->
+        <span v-if="task.repeat" class="inline-flex items-center gap-1">
           <span
-            v-if="task.repeat"
             class="inline-flex"
             @mouseenter="onRepeatTipEnter"
             @mouseleave="onRepeatTipLeave"
@@ -282,15 +299,16 @@ function onSubDragEnd() {
               :class="warm ? 'text-amber-600' : 'text-brand/90'"
             />
           </span>
-          <span
-            v-if="(task.attachments?.length ?? 0) > 0"
-            class="inline-flex items-center gap-1 cursor-pointer"
-            :class="warm ? 'text-amber-600' : 'text-brand/80'"
-            :title="`${task.attachments.length} 个附件，点击打开查看/预览`"
-            @click.stop="emit('edit', task)"
-          >
-            <AppIcon name="paperclip" :size="12" />{{ task.attachments.length }}
-          </span>
+          <span v-if="nextOccurrenceText" title="下一次出现">{{ nextOccurrenceText }}</span>
+        </span>
+        <span
+          v-if="(task.attachments?.length ?? 0) > 0"
+          class="inline-flex items-center gap-1 cursor-pointer"
+          :class="warm ? 'text-amber-600' : 'text-brand/80'"
+          :title="`${task.attachments.length} 个附件，点击打开查看/预览`"
+          @click.stop="emit('edit', task)"
+        >
+          <AppIcon name="paperclip" :size="12" />{{ task.attachments.length }}
         </span>
       </div>
     </div>

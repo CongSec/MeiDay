@@ -13,7 +13,7 @@ import { queueSyncChange } from '@/utils/syncReport'
 import { clearReminderSyncPending, hasReminderSyncPending, markReminderSyncPending } from '@/utils/reminderSyncReport'
 import { addDays, addDaysKey, dateKeyOf, diffDaysKey, nowIso, todayKey } from '@/utils/time'
 import { isProjectTaskActiveToday, isTaskVisibleToday } from '@/utils/todayFilter'
-import { buildOccurrenceTemplate, buildReminderPayload, buildRepeatOccurrence, hasNextUnprocessedRepeatDay, nextRepeatDate, repeatRuleFingerprint, repeatShapeEquals, rootIdOf, shiftTaskTimes, skipProcessedRepeatDays } from '@/utils/repeat'
+import { buildOccurrenceTemplate, buildReminderPayload, buildRepeatOccurrence, deterministicOccurrenceId, hasNextUnprocessedRepeatDay, nextRepeatDate, repeatRuleFingerprint, repeatShapeEquals, rootIdOf, shiftTaskTimes, skipProcessedRepeatDays } from '@/utils/repeat'
 import { api } from '@/api/client'
 import { logAudit, logAttachmentDeletion, safeDetail } from '@/utils/audit'
 import { UNCATEGORIZED, type AttachmentMeta, type RepeatMaster, type Subtask, type Task, type TombstoneEntry } from '@/types'
@@ -628,6 +628,85 @@ async function listTrashShardMonths(client: OssClient, username: string, project
 function mergeUnique(base: Task[], incoming: Task[]): Task[] {
   const seen = new Set(base.map((t) => t.id))
   return [...base, ...incoming.filter((t) => !seen.has(t.id))]
+}
+/** 从 repeatProcessed 里删掉某一天（清空后归一为 undefined，避免留下空对象污染比较） */
+function withoutProcessedDay(
+  map: Record<string, 'completed' | 'deleted'> | undefined,
+  date: string,
+): Record<string, 'completed' | 'deleted'> | undefined {
+  if (!map?.[date]) return map
+  const next = { ...map }
+  delete next[date]
+  return Object.keys(next).length ? next : undefined
+}
+/** 单日（入舱/提前完成）记录里「该日已处理标记」的承载任务定位，恢复与永久删除共用。
+ *
+ * 【历史缺陷（用户反馈：点恢复没反应、胶囊里那条不见了、今日也不出现）】
+ * 按天入舱/单日完成时，`repeatProcessed[day]` 实际写在**当日那次出现的任务**上：物化任务的 id 由
+ * `deterministicOccurrenceId(rootId, 出现日, 规则)` 派生，与记录里的 `repeatOccurrence.rootId`
+ * （重复链根任务 id）**不是同一个对象**；而恢复/永久删除只按 rootId 去找根任务，标记于是永远清不掉：
+ * 今日视图按 `repeatProcessed[date]` 判定「该日已处理」→ 这一天永久不可见，而胶囊记录却被无条件删除。
+ *
+ * 这里按「同一条重复链」扫描两侧（活跃 + 回收站）：根任务本身（id === rootId）或任何
+ * `repeatRootId === rootId` 的出现任务，只要带着该日标记就返回。历史数据（标记只写在出现任务上）
+ * 也能被命中，不需要新增字段。 */
+function occurrenceCarriers(active: Task[], trash: Task[], rootId: string, date: string): Task[] {
+  const out: Task[] = []
+  for (const t of [...active, ...trash]) {
+    if (out.includes(t)) continue
+    // 单日胶囊记录本身不是「承载标记的待办」：它的 id 是合成的 rootId::date、带 repeatOccurrence，
+    // 只是记录副本。排除它，否则会把“记录自己”当成可恢复目标，把“什么都没恢复”误判为成功。
+    if (t.repeatOccurrence) continue
+    // 已删除（入舱/软删）的记录同理：清它的标记不会让任何待办出现
+    if (t.status === 'deleted') continue
+    if (t.id !== rootId && (t.repeatRootId ?? t.id) !== rootId) continue
+    if (!t.repeatProcessed?.[date]) continue
+    out.push(t)
+  }
+  return out
+}
+/** 该重复链是否还有「仍留在活跃列表的待办任务」：有则这一天的待办能靠它自己重新长出来 */
+function hasPendingChainTask(active: Task[], rootId: string): boolean {
+  return active.some((t) => t.status === 'pending' && (t.id === rootId || (t.repeatRootId ?? t.id) === rootId))
+}
+/** 把任务（含子任务）时间整体平移 N 天，**保留子任务完成状态与附件**。
+ *  `shiftTaskTimes` 会把子任务重置为未完成（那是“新一期出现”的语义）；恢复某一天的待办必须保真，
+ *  否则用户勾掉的子任务会凭空复活。 */
+function shiftTaskTimesKeepProgress(task: Task, days: number): Task {
+  const shift = (iso: string | null | undefined) => (iso ? addDays(iso, days) : iso)
+  return {
+    ...task,
+    startTime: task.startTime ? addDays(task.startTime, days) : '',
+    endTime: task.endTime ? addDays(task.endTime, days) : '',
+    reminderTime: task.reminderTime ? addDays(task.reminderTime, days) : null,
+    isReminded: false,
+    subtasks: (task.subtasks ?? []).map((s) => ({
+      ...s,
+      startTime: s.startTime ? addDays(s.startTime, days) : '',
+      endTime: s.endTime ? addDays(s.endTime, days) : '',
+      reminderTime: s.reminderTime ? addDays(s.reminderTime, days) : null,
+    })),
+  }
+}
+/** 用单日记录的快照复活「该日那次出现」的待办任务（链已自然结束、出现任务已被移出活跃列表时用）。
+ *  - id 用确定性派生：同一链 + 同一出现日 + 同一规则在各端算出同一 id（见 deterministicOccurrenceId），
+ *    多端合并收敛为一条，不会与将来重新物化出的那条重复；
+ *  - 时间直接取记录快照：记录是在入舱「顺延到下一期」**之前**生成的，正好保留该日的原时间；
+ *  - 清掉该日标记与记录专属字段，避免复活出来的任务立刻又被自己挡住。 */
+function reviveOccurrence(record: Task, rootId: string, date: string, projectId: string): Task | null {
+  const rule = record.repeat
+  if (!rule) return null
+  return normalizeTask({
+    ...record,
+    id: deterministicOccurrenceId(rootId, date, rule),
+    projectId,
+    status: 'pending',
+    updatedAt: nowIso(),
+    isReminded: false,
+    repeatProcessed: withoutProcessedDay(record.repeatProcessed, date),
+    repeatOccurrence: undefined,
+    repeatDoneDay: undefined,
+  })
 }
 /**
  * 重复模板合并（R4 修复：墓碑感知 + last-writer-wins，替代按 id 简单并集）：
@@ -4518,7 +4597,9 @@ export const useTasksStore = defineStore('tasks', {
       // 删除后统一对账：把该任务 id 从今日顺序表移除（防死 id 残留）
       this.reconcileTodayOrder()
     },
-    restore(id: string, toProjectId?: string) {
+    /** 恢复一条胶囊记录（回收站任务 / 当天完成的活跃任务）。返回 false 表示**什么都没恢复**，
+     *  此时绝不改动胶囊数据（调用方据此提示失败并保留记录，可重试）。 */
+    restore(id: string, toProjectId?: string): boolean {
       let task: Task | undefined
       let trashPid: string | undefined
       for (const [pid, list] of Object.entries(this.trash)) {
@@ -4535,38 +4616,60 @@ export const useTasksStore = defineStore('tasks', {
           if (task) break
         }
       }
-      if (!task) return
+      if (!task) return false
       // 显式恢复 = 用户要把这条记录找回来：清除它的「永久删除墓碑」。
       // 单日记录的 id 是合成的（同一重复日会再次物化出同一 id），不清会挡住它下次入舱。
       void this.clearPurgedTombstones(trashPid ?? task.projectId, [id])
-      // 单日记录（提前完成/入舱生成的 per-day 回收站记录）：恢复时清除根任务/模板上该日的
-      // 已处理标记，让该重复日重新作为待办出现；不生成合成 id 的活跃任务
+      // 单日记录（提前完成/入舱生成的 per-day 回收站记录）：恢复 = 「清除该日标记 + 让该日重新作为
+      // 待办出现」，而不是生成合成 id 的活跃任务。
+      // 【定位修复】标记可能只写在「当日那次出现的任务」上（id = deterministicOccurrenceId(rootId,
+      // 出现日, 规则)，与记录里的 rootId 不同）：旧实现只按 rootId 去找根任务，标记清不掉 → 该重复日
+      // 永久不可见，而胶囊记录却被无条件删除（用户反馈的现象）。改按全链扫描定位，见 occurrenceCarriers。
       if (task.repeatOccurrence) {
         const { rootId, date } = task.repeatOccurrence
-        const root = this.all.find((x) => x.id === rootId) ?? this.allTrash.find((x) => x.id === rootId)
-        if (root?.repeatProcessed?.[date]) {
-          root.repeatProcessed = { ...root.repeatProcessed }
-          delete root.repeatProcessed[date]
-          if (!Object.keys(root.repeatProcessed).length) root.repeatProcessed = undefined
-          root.updatedAt = nowIso()
-          if (root.status === 'completed') this._persistTrash(root.projectId, true)
-          else this._persist(root.projectId)
+        const targetPid = toProjectId ?? task.projectId
+        let restored = false
+        const carriers = occurrenceCarriers(this.all, this.allTrash, rootId, date)
+        // ① 清掉这条重复链上所有承载该日标记的任务。
+        //    - 活跃待办：改 updatedAt 才能赢跨端 LWW，否则刷新后旧标记会被并集合并复活；
+        //    - 已完成任务/归档记录：updatedAt 是「完成时间」（决定日历/统计归属与落哪个分片），绝不能改。
+        for (const c of carriers) {
+          c.repeatProcessed = withoutProcessedDay(c.repeatProcessed, date)
+          if (c.status === 'pending') c.updatedAt = nowIso()
+          const inTrash = (this.trash[c.projectId] ?? []).includes(c)
+          if (inTrash) this._persistTrash(c.projectId, true)
+          else this._persist(c.projectId)
+          restored = true
         }
-        // 同时清除重复模板上该日的标记（模板承载日历未来重复日显示）
+        // ② 当日的出现任务仍在活跃列表（只是被标记挡住、且时间已被顺延到下一个重复日）：
+        //    把时间平移回该日。新模型（有 rule.start）靠 date >= start 显示，老模型靠起止/提醒时间
+        //    判定 —— 老数据不平移回来的话，恢复后今天仍然不显示。
+        const liveCarrier = carriers.find((c) => c.status === 'pending')
+        if (liveCarrier) {
+          const ownDay = dateKeyOf(liveCarrier.reminderTime || liveCarrier.startTime || liveCarrier.endTime)
+          if (ownDay && ownDay !== date) {
+            const shifted = shiftTaskTimesKeepProgress(liveCarrier, diffDaysKey(ownDay, date))
+            shifted.updatedAt = nowIso()
+            const list = this.tasks[liveCarrier.projectId] ?? []
+            this.tasks[liveCarrier.projectId] = sortActiveList(
+              list.map((x) => (x.id === liveCarrier.id ? shifted : x)),
+            )
+            this._persist(liveCarrier.projectId)
+          }
+        }
+        // ③ 同时清除重复模板上该日的标记（模板承载日历未来重复日显示；墓碑不参与恢复，见 R4）
         for (const [p, ms] of Object.entries(this.repeats)) {
           const list = ms ?? []
           let changed = false
           const next = list.map((m) => {
             if (m.deletedAt) return m // 墓碑不参与恢复（R4）
             if (m.template.repeatProcessed?.[date] && (m.rootTaskId ?? m.template.repeatRootId ?? m.id) === rootId) {
-              const tp = { ...(m.template.repeatProcessed ?? {}) }
-              delete tp[date]
               changed = true
               return {
                 ...m,
                 template: {
                   ...m.template,
-                  repeatProcessed: Object.keys(tp).length ? tp : undefined,
+                  repeatProcessed: withoutProcessedDay(m.template.repeatProcessed, date),
                 },
                 updatedAt: nowIso(),
               }
@@ -4576,9 +4679,71 @@ export const useTasksStore = defineStore('tasks', {
           if (changed) {
             this.repeats[p] = next
             this._persistRepeats(p)
+            restored = true
           }
         }
-        // 从回收站/活跃列表移除该单日记录，不进入活跃列表
+        // ④ 链条已自然结束（该日之后没有未处理的重复日：入舱时出现任务被移出活跃列表并写了墓碑，
+        //    或模板被推进/置墓碑）——此时清标记不会让任何待办出现，必须真正「复活」这一天的待办，
+        //    否则就是“记录删了、什么都没还回来”。
+        if (!hasPendingChainTask(this.all, rootId)) {
+          const today = todayKey()
+          let chainRestored = false
+          // 该日已到/已过：直接按记录快照复活「那一天的出现任务」。
+          // 未来日不走这条——把未来出现塞进活跃列表会与模板重复生成同一天（交给下面的模板路径）。
+          if (date <= today) {
+            const revived = reviveOccurrence(task, rootId, date, targetPid)
+            if (revived && !(this.tasks[targetPid] ?? []).some((x) => x.id === revived.id)) {
+              this.tasks[targetPid] = sortActiveList(mergeUnique(this.tasks[targetPid] ?? [], [revived]))
+              // 同 id 的残留回收站副本一并清掉，避免同一天出现两条
+              this.trash[targetPid] = (this.trash[targetPid] ?? []).filter((t) => t.id !== revived.id)
+              // 显式恢复 = 用户要把这条找回来：清掉入舱时写的墓碑，否则其它端合并时又把它剔除
+              void this.removeTombstones(targetPid, [revived.id])
+              void this.clearPurgedTombstones(targetPid, [revived.id])
+              this._persist(targetPid)
+              chainRestored = true
+            }
+          }
+          if (!chainRestored) {
+            // 模板路径：未来某次出现被入舱后（模板被置墓碑 / dueDate 被推进），把模板回到该日，
+            // 下一次物化就会重新长出这一天（dueDate 与时间都按当前 dueDate 差值平移回去）。
+            // 仅当该日还在未来才回退 dueDate：对过去日回退会让物化器一路推进到今天，与已存在的
+            // 今日出现撞成两条（过去日只走上面的记录快照复活）。
+            if (date > today) {
+              for (const [p, ms] of Object.entries(this.repeats)) {
+                const idx = (ms ?? []).findIndex(
+                  (m) =>
+                    (m.rootTaskId ?? m.template.repeatRootId ?? m.id) === rootId &&
+                    (m.deletedAt !== undefined || m.dueDate > date),
+                )
+                if (idx < 0) continue
+                const m = ms[idx]
+                if (!m.template.repeat) continue
+                const list = [...ms]
+                list[idx] = {
+                  ...m,
+                  deletedAt: undefined,
+                  dueDate: date,
+                  template: {
+                    ...shiftTaskTimes(m.template, diffDaysKey(m.dueDate, date)),
+                    repeatProcessed: withoutProcessedDay(m.template.repeatProcessed, date),
+                  },
+                  updatedAt: nowIso(),
+                }
+                this.repeats[p] = list
+                this._persistRepeats(p)
+                chainRestored = true
+                break
+              }
+            }
+          }
+          if (chainRestored) restored = true
+        }
+        if (!restored) {
+          // 什么都没恢复：**保留胶囊记录**（绝不删除用户数据），由调用方提示失败并可重试
+          logAudit('恢复任务失败', safeDetail(`任务ID：${id}，日期：${date}，项目ID：${task.projectId}`))
+          return false
+        }
+        // ⑤ 记录本身从回收站移除：放在「确认恢复成功」之后，失败时记录保留
         if (trashPid !== undefined) {
           this.trash[trashPid] = (this.trash[trashPid] ?? []).filter((t) => t.id !== id)
           this._persistTrash(trashPid, true)
@@ -4589,7 +4754,9 @@ export const useTasksStore = defineStore('tasks', {
           }
         }
         logAudit('恢复任务', safeDetail(`任务ID：${id}，项目ID：${task.projectId}`))
-        return
+        // 恢复后统一对账：该日重新可见时按时间登记进今日顺序表
+        this.reconcileTodayOrder()
+        return true
       }
       const oldPid = task.projectId
       // 已删除项目的任务恢复时重新归属到有效项目，避免成为刷新后不可见的“孤儿”
@@ -4628,6 +4795,7 @@ export const useTasksStore = defineStore('tasks', {
       logAudit('恢复任务', safeDetail(`任务ID：${task.id}，项目ID：${task.projectId}`))
       // 恢复后统一对账：恢复的待办若今日可见，按时间重新登记进今日顺序表
       this.reconcileTodayOrder()
+      return true
     },
     /** 批量新增任务（Markdown 导入用）：整批合并落盘，避免逐条防抖写 OSS */
     bulkAdd(list: Task[]) {
@@ -4730,17 +4898,17 @@ export const useTasksStore = defineStore('tasks', {
         void this.upsertTombstones(projectId, [target])
         void this.upsertTombstones(projectId, [{ id: purgedTombstoneId(target.id), updatedAt: nowIso() }])
       }
-      // 永久删除单日记录：清除根任务/模板上该日的已处理标记，该重复日重新作为待办出现
+      // 永久删除单日记录：清除该日标记，该重复日重新作为待办出现。
+      // 【定位修复】标记可能只写在「当日出现任务」上（id ≠ rootId）：按全链扫描定位，见 occurrenceCarriers。
+      // 已完成归档记录的 updatedAt 是「完成时间」，只清标记、绝不动它。
       if (target?.repeatOccurrence) {
         const { rootId, date } = target.repeatOccurrence
-        const root = this.all.find((x) => x.id === rootId) ?? this.allTrash.find((x) => x.id === rootId)
-        if (root?.repeatProcessed?.[date]) {
-          root.repeatProcessed = { ...root.repeatProcessed }
-          delete root.repeatProcessed[date]
-          if (!Object.keys(root.repeatProcessed).length) root.repeatProcessed = undefined
-          root.updatedAt = nowIso()
-          if (root.status === 'completed') this._persistTrash(root.projectId, true)
-          else this._persist(root.projectId)
+        for (const c of occurrenceCarriers(this.all, this.allTrash, rootId, date)) {
+          c.repeatProcessed = withoutProcessedDay(c.repeatProcessed, date)
+          if (c.status === 'pending') c.updatedAt = nowIso()
+          const inTrash = (this.trash[c.projectId] ?? []).includes(c)
+          if (inTrash) this._persistTrash(c.projectId, true)
+          else this._persist(c.projectId)
         }
         for (const [p, ms] of Object.entries(this.repeats)) {
           const list = ms ?? []
@@ -4748,14 +4916,12 @@ export const useTasksStore = defineStore('tasks', {
           const next = list.map((m) => {
             if (m.deletedAt) return m // 墓碑不参与恢复（R4）
             if (m.template.repeatProcessed?.[date] && (m.rootTaskId ?? m.template.repeatRootId ?? m.id) === rootId) {
-              const tp = { ...(m.template.repeatProcessed ?? {}) }
-              delete tp[date]
               changed = true
               return {
                 ...m,
                 template: {
                   ...m.template,
-                  repeatProcessed: Object.keys(tp).length ? tp : undefined,
+                  repeatProcessed: withoutProcessedDay(m.template.repeatProcessed, date),
                 },
                 updatedAt: nowIso(),
               }
@@ -5621,15 +5787,17 @@ export const useTasksStore = defineStore('tasks', {
       }
       if (sourcePid === undefined) return false
       const targetPid = toProjectId ?? sourcePid
-      // 单日记录恢复会清除根任务/模板上的该日标记并写回其所在项目：纳入快照与落盘范围。
-      // tasks/trash 涉及源/目标/根项目；repeats 只涉及内存中已加载且含该根同源模板的项目，
+      // 单日记录恢复会清除该日标记并写回承载它的项目：纳入快照与落盘范围。
+      // 【定位修复】标记可能写在「当日出现任务」上（其 id 由 deterministicOccurrenceId 派生，≠ rootId）：
+      // 把这条重复链上所有承载任务所在项目都纳入范围，否则改了内存却只落盘根项目 → 刷新后旧标记复活。
+      // tasks/trash 涉及源/目标/全部承载项目；repeats 只涉及内存中已加载且含该根同源模板的项目，
       // 避免把未加载项目的 repeats 文件写成空数组。
       const affected = new Set<string>([sourcePid, targetPid])
       const affectedRepeats = new Set<string>()
       if (task?.repeatOccurrence) {
         const rootId = task.repeatOccurrence.rootId
-        const root = this.all.find((x) => x.id === rootId) ?? this.allTrash.find((x) => x.id === rootId)
-        if (root) affected.add(root.projectId)
+        const date = task.repeatOccurrence.date
+        for (const c of occurrenceCarriers(this.all, this.allTrash, rootId, date)) affected.add(c.projectId)
         for (const [p, ms] of Object.entries(this.repeats)) {
           if ((ms ?? []).some((m) => (m.rootTaskId ?? m.template.repeatRootId ?? m.id) === rootId)) affectedRepeats.add(p)
         }
@@ -5650,7 +5818,11 @@ export const useTasksStore = defineStore('tasks', {
       for (const pid of affected) {
         tombstonesSnap.set(pid, this.snapshotTombstones(pid))
       }
-      this.restore(id, toProjectId)
+      // restore 返回 false = 该重复日的待办已无处可恢复：**不写任何 OSS 数据**（胶囊记录保留，可重试）
+      if (!this.restore(id, toProjectId)) {
+        useUiStore().toast('恢复失败：未找到该重复日的待办，胶囊记录已保留，可稍后重试', 'error')
+        return false
+      }
       // 恢复路径先落墓碑（移除恢复任务的墓碑写盘），再写 tasks/trash，避免其他设备按旧墓碑误杀
       for (const pid of affected) await this.saveTombstonesNow(pid).catch(() => false)
       const jobs: Promise<boolean>[] = []
@@ -5755,11 +5927,15 @@ export const useTasksStore = defineStore('tasks', {
         (this.trash[projectId] ?? []).find((t) => t.id === id)
       const affected = new Set<string>([projectId])
       const affectedRepeats = new Set<string>()
-      let root: Task | undefined
+      // 单日记录会把该日标记从「任意承载它的同链任务」上清掉（标记可能写在当日出现任务、而非根任务，
+      // 见 occurrenceCarriers）：把这些任务所在项目全部纳入快照/落盘范围，并逐个快照对象供失败回滚。
+      const carriers = target?.repeatOccurrence
+        ? occurrenceCarriers(this.all, this.allTrash, target.repeatOccurrence.rootId, target.repeatOccurrence.date)
+        : []
+      const carrierSnaps = carriers.map((c) => ({ ref: c, snap: JSON.parse(JSON.stringify(c)) as Task }))
+      for (const c of carriers) affected.add(c.projectId)
       if (target?.repeatOccurrence) {
         const rootId = target.repeatOccurrence.rootId
-        root = this.all.find((x) => x.id === rootId) ?? this.allTrash.find((x) => x.id === rootId)
-        if (root) affected.add(root.projectId)
         for (const [p, ms] of Object.entries(this.repeats)) {
           if ((ms ?? []).some((m) => (m.rootTaskId ?? m.template.repeatRootId ?? m.id) === rootId)) affectedRepeats.add(p)
         }
@@ -5776,7 +5952,6 @@ export const useTasksStore = defineStore('tasks', {
       for (const pid of affectedRepeats) {
         repeatsSnap.set(pid, JSON.parse(JSON.stringify(this.repeats[pid] ?? [])))
       }
-      const rootSnap = root ? JSON.parse(JSON.stringify(root)) : undefined
       this.permanentDelete(projectId, id)
       // 先落「永久删除墓碑」，再写 tasks/trash（与 restoreConfirmed / sweepCompleted 同一写序）：
       // 其它端合并回收站分片/活跃列表时据此剔除，避免记录被并集写回（多端复活）。
@@ -5787,7 +5962,7 @@ export const useTasksStore = defineStore('tasks', {
         // 先同步还原全部内存并取消防抖写盘，再做 IDB/墓碑还原：
         // 否则还原过程中的网络等待期间，permanentDelete 排定的防抖写盘会把「已删除」状态写进 OSS
         for (const pid of affected) tombstoneDebouncers.get(pid)?.cancel()
-        if (root && rootSnap) Object.assign(root, rootSnap)
+        for (const { ref, snap } of carrierSnaps) Object.assign(ref, snap)
         for (const [pid, snap] of tombstonesSnap) await this.restoreTombstones(pid, snap)
         for (const [pid, list] of tasksSnap) this.tasks[pid] = list
         for (const [pid, list] of trashSnap) this.trash[pid] = list
@@ -5815,9 +5990,9 @@ export const useTasksStore = defineStore('tasks', {
       const ok = (await Promise.all(jobs)).every(Boolean)
       if (ok) return true
       // 失败回滚：先同步还原全部内存（含墓碑，避免「删除没成功、墓碑却留下」导致该任务被其它端
-      // 永久剔除），再还原 IDB / 墓碑写盘。根任务对象被原地改过，需用深拷贝还原。
+      // 永久剔除），再还原 IDB / 墓碑写盘。承载该日标记的任务对象被原地改过，需用深拷贝还原。
       for (const pid of affected) tombstoneDebouncers.get(pid)?.cancel()
-      if (root && rootSnap) Object.assign(root, rootSnap)
+      for (const { ref, snap } of carrierSnaps) Object.assign(ref, snap)
       for (const [pid, snap] of tombstonesSnap) await this.restoreTombstones(pid, snap)
       for (const [pid, list] of tasksSnap) this.tasks[pid] = list
       for (const [pid, list] of trashSnap) this.trash[pid] = list
