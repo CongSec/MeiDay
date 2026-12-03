@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, type AuditLog } from '@/api/client'
+import { api, type AuditLog, type LogFacets } from '@/api/client'
 import AppIcon from '@/components/AppIcon.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 
@@ -9,8 +9,12 @@ const mobileActions = inject<{ title: string } | null>('mobile-actions', null)
 const items = ref<AuditLog[]>([])
 const total = ref(0)
 const loading = ref(false)
-const actions = ref<{ action: string; count: number }[]>([])
-const ips = ref<{ ip: string; count: number }[]>([])
+/** 三个筛选下拉的分面计数：随其它筛选条件实时变化 */
+const facets = ref<LogFacets>({
+  actions: { total: 0, items: [] },
+  ips: { total: 0, items: [] },
+  security: { total: 0, safe: 0, normal: 0 },
+})
 
 const action = ref('')
 const ip = ref('')
@@ -103,6 +107,25 @@ function onTablePointerEnd(e: PointerEvent) {
 const page = computed(() => (limit.value ? Math.floor(offset.value / limit.value) : 0))
 const pageCount = computed(() => (limit.value ? Math.max(1, Math.ceil(total.value / limit.value)) : 1))
 
+/** 行为候选：只保留「其它筛选条件」下还有数据的项；已选但当前落空的行为仍显示为 0，
+ *  以免用户的选择被悄悄抹掉（下拉里选不中自己反而更迷惑）。 */
+const actionOptions = computed(() => {
+  const list = facets.value.actions.items.filter((a) => a.count > 0)
+  if (action.value && !list.some((a) => a.action === action.value)) {
+    return [{ action: action.value, count: 0 }, ...list]
+  }
+  return list
+})
+
+/** IP 候选：同上 */
+const ipOptions = computed(() => {
+  const list = facets.value.ips.items.filter((i) => i.count > 0)
+  if (ip.value && !list.some((i) => i.ip === ip.value)) {
+    return [{ ip: ip.value, count: 0 }, ...list]
+  }
+  return list
+})
+
 function statusClass(s: number | null): string {
   if (s === null) return 'bg-slate-100 text-slate-500'
   if (s < 300) return 'bg-emerald-50 text-emerald-600'
@@ -129,28 +152,9 @@ async function load() {
     })
     items.value = r.items
     total.value = r.total
+    facets.value = r.facets
   } finally {
     loading.value = false
-  }
-  // 同步刷新“全部行为 / IP”下拉计数，避免清空/刷新后括号里的数字对不上
-  await Promise.all([refreshActions(), refreshIps()])
-}
-
-async function refreshActions() {
-  try {
-    const r = await api.getLogActions()
-    actions.value = r.items
-  } catch {
-    /* ignore */
-  }
-}
-
-async function refreshIps() {
-  try {
-    const r = await api.getLogIps()
-    ips.value = r.items
-  } catch {
-    /* ignore */
   }
 }
 
@@ -298,8 +302,8 @@ onUnmounted(() => {
       <div>
         <label class="text-[11px] text-slate-400 block mb-1">行为</label>
         <select v-model="action" class="w-48 border rounded-lg px-2.5 py-1.5 text-sm bg-white" @change="applyFilter">
-          <option value="">全部行为</option>
-          <option v-for="a in actions" :key="a.action" :value="a.action">
+          <option value="">全部行为（{{ facets.actions.total }}）</option>
+          <option v-for="a in actionOptions" :key="a.action" :value="a.action">
             {{ a.action }}（{{ a.count }}）
           </option>
         </select>
@@ -307,8 +311,8 @@ onUnmounted(() => {
       <div>
         <label class="text-[11px] text-slate-400 block mb-1">IP</label>
         <select v-model="ip" class="w-44 border rounded-lg px-2.5 py-1.5 text-sm bg-white" @change="applyFilter">
-          <option value="">全部IP</option>
-          <option v-for="i in ips" :key="i.ip" :value="i.ip">
+          <option value="">全部IP（{{ facets.ips.total }}）</option>
+          <option v-for="i in ipOptions" :key="i.ip" :value="i.ip">
             {{ i.ip }}（{{ i.count }}）
           </option>
         </select>
@@ -320,9 +324,9 @@ onUnmounted(() => {
           class="w-28 border rounded-lg px-2.5 py-1.5 text-sm bg-white"
           @change="applyFilter"
         >
-          <option value="">全部</option>
-          <option value="1">仅安全</option>
-          <option value="0">仅非安全</option>
+          <option value="">全部（{{ facets.security.total }}）</option>
+          <option value="1">仅安全（{{ facets.security.safe }}）</option>
+          <option value="0">仅非安全（{{ facets.security.normal }}）</option>
         </select>
       </div>
       <div>

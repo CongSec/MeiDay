@@ -7,6 +7,7 @@ from ..audit import (
     client_ip,
     get_log_retention_days,
     log_action,
+    query_log_facets,
     query_logs,
     set_log_retention_days,
 )
@@ -61,6 +62,8 @@ def get_logs(
 ):
     """按时间倒序返回【当前登录用户自己】的操作日志，支持 行为/IP/安全/时间段/关键词 过滤与分页。
 
+    同时返回 facets（行为/IP/安全 三个下拉的分面计数）：每个维度的计数只受
+    「其他筛选条件」影响（不含它自己），前端据此让下拉里的数字跟着筛选实时变化。
     权限隔离：强制以当前会话用户过滤，其他用户（含其注册/登录等）的日志不可见。
     """
     rows, total = query_logs(
@@ -74,7 +77,22 @@ def get_logs(
         limit=limit,
         offset=offset,
     )
-    return {"total": total, "offset": offset, "limit": limit, "items": rows}
+    facets = query_log_facets(
+        username=username,
+        action=action,
+        ip=ip,
+        security=security,
+        start=start,
+        end=end,
+        keyword=keyword,
+    )
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "items": rows,
+        "facets": facets,
+    }
 
 
 @router.get("/logs/actions")

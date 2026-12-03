@@ -152,10 +152,16 @@ async def audit_middleware(request: Request, call_next):
         )
         raise
     duration_ms = int((time.perf_counter() - start) * 1000)
+    # 外网爬虫/扫描器探测不存在的路径（/wp-login.php、/.env 等）会持续产生 404：
+    # 这类记录一定拿不到登录身份，而 /api/logs 接口强制按登录用户过滤，匿名行
+    # 对任何人都不可见 —— 写库只是白占空间并拖慢备份/清理。因此「404 且无身份」
+    # 不进数据库，但仍照常写服务器文件日志（app.log），保留被扫描规模的观测线索。
+    # 已登录用户的 404（如旧版客户端调用已删除接口）是真实诊断线索，照旧入库。
+    skip_db = response.status_code == 404 and not username
     log_action(
         action_label(method, path), username=username or None, method=method, path=path,
         status=response.status_code, ip=ip, duration_ms=duration_ms,
-        is_security=is_security,
+        is_security=is_security, to_db=not skip_db,
     )
     return response
 

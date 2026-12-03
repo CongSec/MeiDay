@@ -143,6 +143,7 @@ def log_action(
     duration_ms: Optional[int] = None,
     is_security: bool = False,
     is_high_risk: bool = False,
+    to_db: bool = True,
 ) -> None:
     """写入一条审计日志。日志写入失败绝不影响业务请求。
 
@@ -150,29 +151,32 @@ def log_action(
     数据库与服务器文件日志都会重点标注，便于排查爆破等安全事件。
     is_high_risk=True 表示更高危的操作（如"显示密钥"），日志使用
     AUDIT-HIGHRISK 前缀与更醒目的标志重点记录，便于安全审计排查。
+    to_db=False 表示只写服务器文件日志、跳过数据库 INSERT：中间件用它
+    过滤外网爬虫打不存在路径产生的无名 404（这类行对用户不可见，纯占库）。
     """
     user_agent = ""
     try:
-        with get_conn() as conn:
-            conn.execute(
-                """INSERT INTO audit_logs
-                   (created_at, username, action, method, path, status, ip, user_agent, detail, duration_ms, is_security, is_high_risk)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    datetime.now(TZ).isoformat(timespec="seconds"),
-                    username,
-                    action,
-                    method,
-                    path,
-                    status,
-                    ip,
-                    (user_agent or "")[:512],
-                    (detail or "")[:2000],
-                    duration_ms,
-                    1 if is_security else 0,
-                    1 if is_high_risk else 0,
-                ),
-            )
+        if to_db:
+            with get_conn() as conn:
+                conn.execute(
+                    """INSERT INTO audit_logs
+                       (created_at, username, action, method, path, status, ip, user_agent, detail, duration_ms, is_security, is_high_risk)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        datetime.now(TZ).isoformat(timespec="seconds"),
+                        username,
+                        action,
+                        method,
+                        path,
+                        status,
+                        ip,
+                        (user_agent or "")[:512],
+                        (detail or "")[:2000],
+                        duration_ms,
+                        1 if is_security else 0,
+                        1 if is_high_risk else 0,
+                    ),
+                )
         # 成功也写一条服务器文件日志（backend/logs/app.log），便于直接 tail 查看；
         # 安全相关记录（is_security）用 WARNING 级别重点记录。
         if is_high_risk:
@@ -219,7 +223,7 @@ def _normalize_end(end: str) -> str:
     return e
 
 
-def query_logs(
+def _build_log_where(
     *,
     username: str = "",
     action: str = "",
@@ -228,27 +232,25 @@ def query_logs(
     start: str = "",
     end: str = "",
     keyword: str = "",
-    limit: int = 100,
-    offset: int = 0,
-) -> tuple[list[dict], int]:
-    """按时间倒序返回操作日志，支持 行为/IP/安全/时间段/关键词 过滤与分页。
+    exclude: tuple[str, ...] = (),
+) -> tuple[str, list]:
+    """构造操作日志查询的 WHERE 子句与参数。
 
-    - start/end：对 created_at 闭区间过滤（end 自动补秒/毫秒保证含末区间整条日志）；
-    - keyword：对 时间(含空格显示形态)/用户/行为/方式/路径/状态/IP/行为详情(detail)
-      做包含匹配（LIKE，按字面匹配），任一命中即返回。
+    exclude 用于「分面计数」：把某个维度自身的筛选条件排除掉，使该维度的计数
+    只反映「在其他筛选条件下还有多少条」（见 query_log_facets）。
     """
     where: list[str] = []
     params: list = []
     if username:
         where.append("username=?")
         params.append(username)
-    if action:
+    if action and "action" not in exclude:
         where.append("action=?")
         params.append(action)
-    if ip:
+    if ip and "ip" not in exclude:
         where.append("ip=?")
         params.append(ip)
-    if security in ("0", "1"):
+    if security in ("0", "1") and "security" not in exclude:
         where.append("is_security=?")
         params.append(int(security))
     start = start.strip()
@@ -278,6 +280,31 @@ def query_logs(
         )
         params.extend([like] * 9)
     clause = f"WHERE {' AND '.join(where)}" if where else ""
+    return clause, params
+
+
+def query_logs(
+    *,
+    username: str = "",
+    action: str = "",
+    ip: str = "",
+    security: str = "",
+    start: str = "",
+    end: str = "",
+    keyword: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[list[dict], int]:
+    """按时间倒序返回操作日志，支持 行为/IP/安全/时间段/关键词 过滤与分页。
+
+    - start/end：对 created_at 闭区间过滤（end 自动补秒/毫秒保证含末区间整条日志）；
+    - keyword：对 时间(含空格显示形态)/用户/行为/方式/路径/状态/IP/行为详情(detail)
+      做包含匹配（LIKE，按字面匹配），任一命中即返回。
+    """
+    clause, params = _build_log_where(
+        username=username, action=action, ip=ip, security=security,
+        start=start, end=end, keyword=keyword,
+    )
     with get_conn() as conn:
         total = conn.execute(
             f"SELECT COUNT(*) FROM audit_logs {clause}", params
@@ -290,6 +317,83 @@ def query_logs(
     for item in items:
         item.pop("user_agent", None)
     return items, total
+
+
+def query_log_facets(
+    *,
+    username: str = "",
+    action: str = "",
+    ip: str = "",
+    security: str = "",
+    start: str = "",
+    end: str = "",
+    keyword: str = "",
+) -> dict:
+    """「行为 / IP / 安全」三个筛选下拉的分面计数（选项括号里的数字）。
+
+    口径：每个维度的计数 = 其他所有筛选条件都生效、但不含它自己那个筛选时，
+    该选项还能查到多少条。因此选了 IP 后行为下拉的数字会跟着缩，反之亦然；
+    某个维度自己的选择不会裁掉它自己的候选项（否则选完就只剩一个选项）。
+
+    返回：
+    {"actions": {"total", "items": [{"action", "count"}]},
+     "ips":     {"total", "items": [{"ip", "count"}]},
+     "security":{"total", "safe", "normal"}}
+    """
+    # 行为：排除 action 自身
+    action_clause, action_params = _build_log_where(
+        username=username, ip=ip, security=security,
+        start=start, end=end, keyword=keyword,
+    )
+    # IP：排除 ip 自身；空 IP 不参与分类（与旧版 /logs/ips 一致）
+    ip_clause, ip_params = _build_log_where(
+        username=username, action=action, security=security,
+        start=start, end=end, keyword=keyword,
+    )
+    ip_items_clause = f"{ip_clause} AND ip <> ''" if ip_clause else "WHERE ip <> ''"
+    # 安全：排除 security 自身
+    sec_clause, sec_params = _build_log_where(
+        username=username, action=action, ip=ip,
+        start=start, end=end, keyword=keyword,
+    )
+    with get_conn() as conn:
+        action_rows = conn.execute(
+            f"SELECT action, COUNT(*) AS cnt FROM audit_logs {action_clause} "
+            "GROUP BY action ORDER BY cnt DESC, action",
+            action_params,
+        ).fetchall()
+        ip_rows = conn.execute(
+            f"SELECT ip, COUNT(*) AS cnt FROM audit_logs {ip_items_clause} "
+            "GROUP BY ip ORDER BY cnt DESC, ip",
+            ip_params,
+        ).fetchall()
+        sec_rows = conn.execute(
+            f"SELECT is_security, COUNT(*) AS cnt FROM audit_logs {sec_clause} "
+            "GROUP BY is_security",
+            sec_params,
+        ).fetchall()
+        # 全部IP：不筛 IP 时表格里还包含空 IP 的行，单独统计才能与「共 N 条」对上
+        ip_total = conn.execute(
+            f"SELECT COUNT(*) FROM audit_logs {ip_clause}", ip_params
+        ).fetchone()[0]
+    action_total = sum(int(r["cnt"]) for r in action_rows)
+    sec_total = sum(int(r["cnt"]) for r in sec_rows)
+    safe = sum(int(r["cnt"]) for r in sec_rows if r["is_security"] == 1)
+    # is_security 为 NULL 的历史行按非安全计，保证 safe + normal == total
+    normal = sec_total - safe
+    return {
+        "actions": {
+            "total": action_total,
+            "items": [
+                {"action": r["action"], "count": int(r["cnt"])} for r in action_rows
+            ],
+        },
+        "ips": {
+            "total": int(ip_total),
+            "items": [{"ip": r["ip"], "count": int(r["cnt"])} for r in ip_rows],
+        },
+        "security": {"total": sec_total, "safe": safe, "normal": normal},
+    }
 
 
 def get_all_usernames() -> list[str]:

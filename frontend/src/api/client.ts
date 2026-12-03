@@ -305,6 +305,13 @@ export interface AuditLog {
   is_high_risk: number
 }
 
+/** 操作日志筛选下拉的分面计数：每个维度只受「其他筛选条件」影响（不含它自己） */
+export interface LogFacets {
+  actions: { total: number; items: { action: string; count: number }[] }
+  ips: { total: number; items: { ip: string; count: number }[] }
+  security: { total: number; safe: number; normal: number }
+}
+
 export const api = {
   /** 注册只发送 SHA-256(password) 校验子（不可逆密文），明文密码不出浏览器；
    *  需附带点击式验证码（captchaId + captchaAnswer）防批量注册 */
@@ -366,17 +373,13 @@ export const api = {
     if (params.keyword) qs.set('keyword', params.keyword)
     qs.set('limit', String(params.limit ?? 100))
     qs.set('offset', String(params.offset ?? 0))
-    return request<{ total: number; offset: number; limit: number; items: AuditLog[] }>(
-      'GET',
-      `/api/logs?${qs.toString()}`,
-    )
-  },
-  getLogActions() {
-    return request<{ items: { action: string; count: number }[] }>('GET', '/api/logs/actions')
-  },
-  /** IP 分类：当前用户日志中出现过的 IP 及次数（用于筛选下拉） */
-  getLogIps() {
-    return request<{ items: { ip: string; count: number }[] }>('GET', '/api/logs/ips')
+    return request<{
+      total: number
+      offset: number
+      limit: number
+      items: AuditLog[]
+      facets: LogFacets
+    }>('GET', `/api/logs?${qs.toString()}`)
   },
   /** 上报前端行为（任务/项目增删改、打开回收站/设置、显示密钥等） */
   logClient(action: string, detail = '') {
