@@ -48,15 +48,8 @@ const projects = useProjectsStore()
 const tasks = useTasksStore()
 const auth = useAuthStore()
 const ui = useUiStore()
-/** 记住「上次新建任务时选择的项目」：按用户记忆到 localStorage（今日视图新建任务默认用它，不再固定用第一个项目） */
-const lastProjectKey = computed(() => `st_last_project:${auth.username}`)
-function lastProjectId(): string {
-  const id = localStorage.getItem(lastProjectKey.value)
-  return id && projects.projects.some((p) => p.id === id) ? id : ''
-}
-function rememberProject(id: string) {
-  if (id) localStorage.setItem(lastProjectKey.value, id)
-}
+/** 默认项目：今日视图新建任务固定选中「项目列表里的第一个」（项目顺序即侧边栏拖拽顺序），
+ *  不再记忆上次选择；进入项目页新建时由 projectId prop 固定为当前项目，编辑已有任务时仍用任务原项目。 */
 /** 所属项目下拉选项：时间胶囊编辑时任务可能属于已删除项目，需一并提供，避免无法保留原项目 */
 const projectOptions = computed(() =>
   props.capsuleEdit
@@ -217,10 +210,7 @@ watch(
     end.value = toLocalInput(isSub ? s?.endTime : t?.endTime)
     const _rt = toLocalInput(isSub ? s?.reminderTime : t?.reminderTime)
     reminder.value = !isSub && t?.repeat && isNewStyleRepeat(t.repeat) ? (_rt ? _rt.slice(11, 16) : '') : _rt
-    projectId.value =
-      t?.projectId ??
-      props.projectId ??
-      (lastProjectId() || (projects.projects[0]?.id ?? ''))
+    projectId.value = t?.projectId ?? props.projectId ?? (projects.projects[0]?.id ?? '')
     status.value = t?.status === 'completed' ? 'completed' : 'pending'
     const r = isSub ? null : (t?.repeat ?? null)
     repeatEnabled.value = !!r
@@ -813,8 +803,6 @@ async function submit() {
   task.repeatProcessed = props.task?.repeatProcessed
   task.repeatOccurrence = props.task?.repeatOccurrence
   task.repeatDoneDay = props.task?.repeatDoneDay
-  // 记住新建任务时选择的项目：下次在今日视图新建任务时默认用它
-  if (!props.task) rememberProject(task.projectId)
   // 点保存立即关闭弹窗；提示由回显后的 toast 负责（成功才提示，失败回滚并弹错误提示）
   saving.value = true
   emit('update:open', false)

@@ -29,10 +29,19 @@ CREATE TABLE IF NOT EXISTS smtp_creds (
     smtp_user TEXT NOT NULL,
     smtp_pass TEXT NOT NULL,
     notify_email TEXT NOT NULL,
-    -- 消息通知回调 ID（10 位随机数）：外部系统凭此 ID 调用 /api/callback 触发邮件通知
-    callback_id TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 消息通知回调 ID：一个账号可绑定多个 ID（每条带备注），外部系统凭 ID 调用
+-- /api/callback 触发邮件通知。id 为全站唯一主键（大小写敏感、支持任意字符）；
+-- 账号删除时级联清理。是否「开启回调」不再单独存开关：表里有记录即为开启。
+CREATE TABLE IF NOT EXISTS callback_ids (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+    remark TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_callback_ids_user ON callback_ids(username);
 
 CREATE TABLE IF NOT EXISTS notify_prefs (
     username TEXT PRIMARY KEY REFERENCES users(username) ON DELETE CASCADE,
@@ -315,14 +324,25 @@ def _migrate_notify_prefs_diary(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE notify_prefs ADD COLUMN diary_unlock_failed INTEGER NOT NULL DEFAULT 1")
 
 
-def _migrate_smtp_callback_id(conn: sqlite3.Connection) -> None:
-    """旧库 smtp_creds 表没有 callback_id 列，启动时补齐（消息通知回调的 10 位随机 ID）。
+def _clear_legacy_callback_id(conn: sqlite3.Connection) -> None:
+    """一次性清空旧版「单回调 ID」列（smtp_creds.callback_id）。
 
-    该列可空：消息通知回调默认关闭（callback_id 为空），账号在设置页点「开启」时才生成。
+    旧版每个账号只有一个 10 位随机回调 ID，现在改为 callback_ids 表里的多条自定义 ID
+    （带备注）。升级时按既定口径【不迁移】旧 ID：直接清空，让用户按新版自行添加；
+    用 settings 表打标记，保证只执行一次，不会每次启动重复执行。
+    旧库可能仍有该列（新库已不再建此列），没有该列时只打标记不做 UPDATE。
     """
+    done = conn.execute(
+        "SELECT 1 FROM settings WHERE key='callback_ids_legacy_cleared'"
+    ).fetchone()
+    if done:
+        return
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(smtp_creds)").fetchall()]
-    if "callback_id" not in cols:
-        conn.execute("ALTER TABLE smtp_creds ADD COLUMN callback_id TEXT")
+    if "callback_id" in cols:
+        conn.execute("UPDATE smtp_creds SET callback_id=NULL WHERE callback_id IS NOT NULL")
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('callback_ids_legacy_cleared', '1')"
+    )
 
 
 def _migrate_pending_tasks(conn: sqlite3.Connection) -> None:
@@ -382,7 +402,7 @@ def init_db() -> None:
         _migrate_audit_logs_v2(conn)
         _migrate_users_v2(conn)
         _migrate_notify_prefs_diary(conn)
-        _migrate_smtp_callback_id(conn)
+        _clear_legacy_callback_id(conn)
         _migrate_pending_tasks(conn)
         _migrate_users_last_seen(conn)
         # 注意：这里【不允许】再写任何“无条件覆盖用户设置”的语句。
@@ -390,6 +410,7 @@ def init_db() -> None:
         #   1) UPDATE smtp_creds SET callback_id=NULL ...   → 每次重启都把所有人的消息通知回调关掉；
         #   2) UPDATE notify_prefs SET login_success=1 ...  → 每次重启都把用户关掉的登录成功提醒重新打开。
         # 两者都会让后端重启改变用户自己在系统里做的设置，已移除。
+        # 回调 ID 的清空只在升级那一刻执行一次（见 _clear_legacy_callback_id 的 settings 标记）。
         # 开关的默认值由建表默认值（notify_prefs 各列 DEFAULT 1）+ 用户操作决定，启动一律不介入。
         # 如需“升级后一次性改某设置”，必须用 user_version 之类的一次性迁移，且不得在常规启动时执行。
         # 清理已删除用户遗留的孤儿提醒数据（可能来自外键关闭时期写入的旧库），
@@ -403,6 +424,10 @@ def init_db() -> None:
         # 同上：清掉已删除用户的发信失败进度（孤儿数据，非用户设置）
         conn.execute(
             "DELETE FROM reminder_failures WHERE username NOT IN (SELECT username FROM users)"
+        )
+        # 同上：清掉已删除用户遗留的回调 ID（旧库外键关闭时期可能留下孤儿行）
+        conn.execute(
+            "DELETE FROM callback_ids WHERE username NOT IN (SELECT username FROM users)"
         )
         # 迁移历史：把已发送(is_reminded=1)的行回填到 sent_reminders，
         # 避免老数据在下次同步时被当作“未发送”而重新发信。

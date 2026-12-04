@@ -2,12 +2,13 @@
 import { computed, inject, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import TutorialModal from '@/components/TutorialModal.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { useStatsStore } from '@/stores/stats'
 import { api } from '@/api/client'
-import type { NotifyPrefs } from '@/api/client'
+import type { NotifyPrefs, CallbackId, CallbackInfo } from '@/api/client'
 import { logAudit, safeDetail } from '@/utils/audit'
 import { hintFromDiag } from '@/utils/ossDiag'
 import { getRawApiBase } from '@/utils/serverConfig'
@@ -57,59 +58,106 @@ async function setNotifyPref(key: 'login_success' | 'login_failed', val: boolean
   }
 }
 
-/** 消息通知回调：默认关闭；「开启」生成全新回调 ID 并展示地址，「关闭」清空 ID 立即失效 */
-const callbackEnabled = ref(false)
-const callbackId = ref('')
+/** 消息通知回调：一个账号可绑定多个自定义 ID（备注只在添加时填写、之后不可修改），列表为空即未开启 */
+const callbackIds = ref<CallbackId[]>([])
 const callbackBusy = ref(false)
+/** 待添加的 ID 与备注 */
+const newCallbackId = ref('')
+const newCallbackRemark = ref('')
+
+/** 用接口返回的列表刷新本地状态 */
+function syncCallbackState(r: CallbackInfo) {
+  callbackIds.value = r.ids
+}
 
 async function loadCallbackState() {
   try {
-    const r = await api.getCallbackInfo()
-    callbackEnabled.value = r.enabled
-    callbackId.value = r.id || ''
+    syncCallbackState(await api.getCallbackInfo())
   } catch {
-    // 加载失败不阻塞设置页，保持默认关闭态
+    // 加载失败不阻塞设置页，保持空列表
   }
 }
 
-async function openCallback() {
-  if (callbackBusy.value) return
-  callbackBusy.value = true
-  try {
-    const r = await api.openCallback()
-    callbackEnabled.value = true
-    callbackId.value = r.id || ''
-    ui.toast('已开启消息回调，新回调地址已生成')
-    logAudit('修改设置', safeDetail('开启消息通知回调'))
-  } catch (e) {
-    ui.toast((e as Error).message || '开启失败', 'error')
-  } finally {
-    callbackBusy.value = false
-  }
-}
-
-async function closeCallback() {
-  if (callbackBusy.value) return
-  callbackBusy.value = true
-  try {
-    await api.closeCallback()
-    callbackEnabled.value = false
-    callbackId.value = ''
-    ui.toast('已关闭消息回调，旧地址已失效')
-    logAudit('修改设置', safeDetail('关闭消息通知回调'))
-  } catch (e) {
-    ui.toast((e as Error).message || '关闭失败', 'error')
-  } finally {
-    callbackBusy.value = false
-  }
-}
-
-const callbackUrl = computed(() => {
-  // 用未代理的原始基址展示真实后端地址（dev 代理桥路径只对内部请求有意义）
-  const base =
-    getRawApiBase() || (typeof window !== 'undefined' ? window.location.origin : '')
-  return callbackId.value && base ? `${base}/api/callback?id=${callbackId.value}` : ''
+/** 展示用真实后端基址（未套开发代理），末尾多余的 / 去掉，避免拼出 // */
+const callbackBase = computed(() => {
+  const base = getRawApiBase() || (typeof window !== 'undefined' ? window.location.origin : '')
+  return (base || '').replace(/\/+$/, '')
 })
+
+/** 回调地址后面附带的示例参数：复制出来的整串就是可直接填写的调用模板 */
+const CALLBACK_PARAM_TEMPLATE =
+  '&dst=（收件邮箱,选填）&project=（项目名，传了就会在对应项目下同时创建一条任务,选填）&title=（任务标题,选填）&content=（任务描述,选填）'
+
+/** 单条回调地址：基础地址与 ID 用实际值（ID 做 URL 编码），参数部分保留可读的示例占位 */
+function callbackUrlOf(id: string): string {
+  return callbackBase.value
+    ? `${callbackBase.value}/api/callback?id=${encodeURIComponent(id)}${CALLBACK_PARAM_TEMPLATE}`
+    : ''
+}
+
+async function addCallbackId() {
+  if (callbackBusy.value) return
+  const cid = newCallbackId.value.trim()
+  if (!cid) {
+    ui.toast('请先填写回调 ID', 'error')
+    return
+  }
+  callbackBusy.value = true
+  try {
+    const r = await api.addCallbackId(cid, newCallbackRemark.value.trim())
+    syncCallbackState(r)
+    ui.toast('已添加回调 ID')
+    logAudit('修改设置', safeDetail(`添加回调 ID：${cid}`))
+    newCallbackId.value = ''
+    newCallbackRemark.value = ''
+  } catch (e) {
+    ui.toast((e as Error).message || '添加失败', 'error')
+  } finally {
+    callbackBusy.value = false
+  }
+}
+
+/** 待删除的回调 ID：点击删除先弹确认框（与「存入时间胶囊」同一个 ConfirmDialog 组件） */
+const pendingDelete = ref<CallbackId | null>(null)
+const deleteMessage = computed(() =>
+  pendingDelete.value
+    ? `删除回调 ID「${pendingDelete.value.id}」后，该地址立即失效，外部系统再调用会返回失败。确定删除吗？`
+    : '',
+)
+
+/** 点击删除：只弹确认框，真正的删除在 confirmRemoveCallbackId 里做 */
+function removeCallbackIdItem(item: CallbackId) {
+  if (callbackBusy.value) return
+  pendingDelete.value = item
+}
+
+async function confirmRemoveCallbackId() {
+  const item = pendingDelete.value
+  if (!item || callbackBusy.value) return
+  callbackBusy.value = true
+  try {
+    const r = await api.removeCallbackId(item.id)
+    syncCallbackState(r)
+    ui.toast('已删除回调 ID')
+    logAudit('修改设置', safeDetail(`删除回调 ID：${item.id}`))
+    pendingDelete.value = null
+  } catch (e) {
+    ui.toast((e as Error).message || '删除失败', 'error')
+  } finally {
+    callbackBusy.value = false
+  }
+}
+
+async function copyCallbackUrl(id: string) {
+  const text = callbackUrlOf(id)
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    ui.toast('回调地址已复制')
+  } catch {
+    ui.toast('复制失败，请手动选中地址复制', 'error')
+  }
+}
 
 const mobileActions = inject<{ title: string } | null>('mobile-actions', null)
 
@@ -380,21 +428,64 @@ async function save() {
             </button>
           </div>
           <div v-if="f.key === 'notifyEmail'" class="pt-1">
-            <div v-if="callbackEnabled" class="text-[11px] text-slate-400 leading-relaxed break-all">
-              消息通知回调：{{ callbackUrl }}，支持 GET 与 POST。GET 通过 URL 参数传 title（邮件标题）、content（邮件正文）、dst（收件邮箱，可选）；POST 通过请求体（JSON 或表单）传同名字段，也可以把字段写在 URL 参数上（同名时以请求体为准），自动识别嵌套字段，未命中时正文兜底为完整请求体。可选传 project（项目名），会在该同名项目下新建任务（标题取 title、描述取 content、开始时间为发送时刻）
-              <span
-                class="cursor-pointer select-none text-brand whitespace-nowrap"
-                :class="{ 'opacity-60 pointer-events-none': callbackBusy }"
-                @click="closeCallback"
-              >关闭</span>
-            </div>
-            <div v-else class="text-[11px] text-slate-400 leading-relaxed">
-              消息通知回调已关闭，开启后将生成全新回调地址
-              <span
-                class="cursor-pointer select-none text-brand whitespace-nowrap"
-                :class="{ 'opacity-60 pointer-events-none': callbackBusy }"
-                @click="openCallback"
-              >开启</span>
+            <div class="border-t border-slate-100 pt-3">
+              <div class="flex items-baseline justify-between gap-2">
+                <div class="text-xs font-medium text-slate-600">消息通知回调</div>
+                <div class="text-[11px] text-slate-400 shrink-0">已绑定 {{ callbackIds.length }} 个 ID</div>
+              </div>
+
+              <div v-if="callbackIds.length" class="mt-1 divide-y divide-slate-100">
+                <div v-for="item in callbackIds" :key="item.id" class="py-1.5 flex items-center gap-2">
+                  <div class="min-w-0 flex-1 text-[12px] text-slate-700 break-all">
+                    <code class="font-mono">{{ item.id }}</code>
+                    <span v-if="item.remark" class="text-slate-400"> · {{ item.remark }}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="w-7 h-7 rounded-md text-slate-400 hover:text-brand hover:bg-slate-100 flex items-center justify-center shrink-0 disabled:opacity-60"
+                    title="复制地址"
+                    :disabled="callbackBusy"
+                    @click="copyCallbackUrl(item.id)"
+                  >
+                    <AppIcon name="clipboard" :size="15" />
+                  </button>
+                  <button
+                    type="button"
+                    class="w-7 h-7 rounded-md text-slate-400 hover:text-red-500 hover:bg-red-50 flex items-center justify-center shrink-0 disabled:opacity-60"
+                    title="删除"
+                    :disabled="callbackBusy"
+                    @click="removeCallbackIdItem(item)"
+                  >
+                    <AppIcon name="trash" :size="15" />
+                  </button>
+                </div>
+              </div>
+              <div v-else class="text-[11px] text-slate-400 mt-2">
+                还没有绑定回调 ID，填一个 ID 添加后即可生效（列表为空等于未开启回调）。
+              </div>
+
+              <div class="mt-2 flex flex-col sm:flex-row gap-2">
+                <input
+                  v-model="newCallbackId"
+                  type="text"
+                  placeholder="回调 ID（自定义）"
+                  autocomplete="off"
+                  class="flex-1 border rounded-lg px-2.5 py-1.5 text-[12px] outline-none focus:ring-2 focus:ring-brand/50 font-mono"
+                />
+                <input
+                  v-model="newCallbackRemark"
+                  type="text"
+                  placeholder="备注（可选，添加后不可修改）"
+                  autocomplete="off"
+                  class="sm:w-48 border rounded-lg px-2.5 py-1.5 text-[12px] outline-none focus:ring-2 focus:ring-brand/50"
+                />
+                <button
+                  type="button"
+                  class="px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-brand hover:opacity-90 shrink-0 disabled:opacity-60"
+                  :disabled="callbackBusy"
+                  @click="addCallbackId"
+                >添加</button>
+              </div>
             </div>
             <button
               type="button"
@@ -566,6 +657,18 @@ async function save() {
       </div>
     </div>
   </div>
+
+  <ConfirmDialog
+    :open="!!pendingDelete"
+    title="删除回调 ID"
+    :message="deleteMessage"
+    confirm-text="删除"
+    confirm-icon="trash"
+    :danger="true"
+    :disabled="callbackBusy"
+    @confirm="confirmRemoveCallbackId"
+    @cancel="pendingDelete = null"
+  />
 
   <TutorialModal :open="tutorialOpen" :kind="tutorialKind" @close="tutorialOpen = false" />
 </template>

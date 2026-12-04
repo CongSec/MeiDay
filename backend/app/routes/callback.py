@@ -1,9 +1,12 @@
 """消息通知回调（Webhook）：外部系统调用本接口触发邮件通知。
 
-- GET  /api/callback?id=<10位随机数>&title=xxx&content=xxx&dst=xxx&project=xxx
-- POST /api/callback?id=<10位随机数>  （id 放 URL；title/content/dst/project 放请求体：JSON 或表单）
-- POST /api/callback                 （id/title/content/dst/project 全放请求体：JSON 或表单）
+- GET  /api/callback?id=<回调ID>&title=xxx&content=xxx&dst=xxx&project=xxx
+- POST /api/callback?id=<回调ID>  （id 放 URL；title/content/dst/project 放请求体：JSON 或表单）
+- POST /api/callback             （id/title/content/dst/project 全放请求体：JSON 或表单）
   公开接口，无需登录，凭 id 鉴权到对应账号；用该账号的 SMTP 配置发信。
+  id 来自 callback_ids 表：一个账号可绑定多个 id，每条可带备注（备注只用于账号侧识别，
+  不影响鉴权本身）。所有 id 同时有效；删掉某条 id 后该 id 立即失效。
+  同一个 id 全站唯一（大小写敏感），支持任意字符（含中文/符号），长度 1-64。
   - title 作邮件主题、content 作邮件正文；
   - dst 可选：合法则发往 dst，缺省/留空发往账号配置的收件邮箱；
   - project 可选：项目名。填了就【在照常发信之后】额外投递一条远程任务——
@@ -13,7 +16,7 @@
   - dst 非法或发送失败：给账号配置的收件邮箱发一封「报错回显」邮件；
     回显邮件发送失败则仅记录日志，不重试、不影响响应。
   - POST 请求里 title/content/dst/project 也可以写在 URL 查询串上（请求体优先、
-    查询串兜底）。这样「project 拼在 URL、正文放 JSON 体」的老写法无需改造即可建任务。
+    查询串兜底）。这样「project 拼在 URL、正文放 JSON 体」的写法无需改造即可建任务。
 
 字段别名归一化（外部系统字段名可不同，无需改造对方）：
   - content 也认 body/text/message/msg/description/summary/detail/data/payload 等；
@@ -24,15 +27,16 @@
   - POST 未命中任何内容字段时，把整个请求体序列化作为正文兜底，保证邮件内容不为空。
   想增加识别的字段名：在下方 _TITLE_KEYS / _CONTENT_KEYS / _DST_KEYS / _PROJECT_KEYS 元组里追加即可。
 
-账号侧接口（需登录，供设置页展示/开关消息通知回调）：
-- GET  /api/callback/info    查询当前账号回调开关状态与 ID（关闭时不生成 ID）
-- POST /api/callback/open    开启：随机生成全新 ID 并落库（旧 ID 立即作废）
-- POST /api/callback/close   关闭：清空 ID（旧 ID 立即失效）
+账号侧接口（需登录，供设置页管理回调 ID 列表；列表为空即等于未开启回调）：
+- GET    /api/callback/info  查询当前账号的全部回调 ID（含备注）
+- POST   /api/callback/ids   添加一个回调 ID（自定义、全站唯一；备注只在添加时填写，之后不可修改）
+- DELETE /api/callback/ids   删除一个回调 ID（?id=...，删除后立即失效）
 """
 
 import json
-import secrets
+import sqlite3
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -41,11 +45,20 @@ from fastapi.responses import JSONResponse
 from ..audit import client_ip, log_action
 from ..auth import get_username
 from ..db import get_conn
+from ..schemas import (
+    CALLBACK_ID_LIMIT,
+    CALLBACK_ID_MAX_LEN,
+    CALLBACK_REMARK_MAX_LEN,
+    CallbackIdAddRequest,
+)
 from ..services import pending_tasks as pending_svc
 from ..services.mailer import send_callback_email, send_callback_error_email
 from ..services.notifier import make_rcpt
 
 router = APIRouter(prefix="/api", tags=["callback"])
+
+# 北京时间：落库时间戳与其它表保持一致（ISO 秒级）
+_TZ = timezone(timedelta(hours=8))
 
 
 def _is_valid_email(addr: str) -> bool:
@@ -87,6 +100,14 @@ def _callback_params(title: str, content: str, project: str = "") -> str:
         f"参数标题：{t or '(空)'}；参数正文：{c or '(空)'}"
         + (f"；项目：{p}" if p else "")
     )
+
+
+def _id_label(cid: str, remark: str = "") -> str:
+    """日志里用来区分「这次命中的是哪个回调 ID」的短标签（含备注，便于多 ID 场景排查）。"""
+    text = f"回调ID：{_clip(cid, 80)}"
+    if remark:
+        text += f"（备注：{_clip(remark, 60)}）"
+    return text
 
 
 # =====================================================================
@@ -200,15 +221,47 @@ def _extract_callback_params(
     return title, content, dst, project
 
 
-def _gen_callback_id(conn) -> str:
-    """生成全账号唯一的 10 位纯数字随机 ID（与既有任意账号冲突则重抽）。"""
-    while True:
-        candidate = f"{secrets.randbelow(10 ** 10):010d}"
-        row = conn.execute(
-            "SELECT 1 FROM smtp_creds WHERE callback_id=?", (candidate,)
-        ).fetchone()
-        if not row:
-            return candidate
+# ---------- 回调 ID 的校验与列表（账号侧） ----------
+
+def _clean_callback_id(raw: str) -> tuple[str, str]:
+    """归一化并校验回调 ID：去首尾空格、长度 1-64。
+
+    返回 (归一化后的 id, 错误信息)；错误信息为空串表示校验通过。
+    字符集不做限制（中文/符号/emoji 均可），但含 # & + 等字符时调用方必须做 URL 编码。
+    """
+    cid = (raw or "").strip()
+    if not cid:
+        return "", "回调 ID 不能为空"
+    if len(cid) > CALLBACK_ID_MAX_LEN:
+        return "", f"回调 ID 最长 {CALLBACK_ID_MAX_LEN} 个字符"
+    return cid, ""
+
+
+def _clean_remark(raw: str) -> tuple[str, str]:
+    """归一化并校验备注：去首尾空格、长度不超过上限；允许为空。"""
+    remark = (raw or "").strip()
+    if len(remark) > CALLBACK_REMARK_MAX_LEN:
+        return "", f"备注最长 {CALLBACK_REMARK_MAX_LEN} 个字符"
+    return remark, ""
+
+
+def _callback_ids_of(conn, username: str) -> list[dict]:
+    """该账号绑定的全部回调 ID（新添加的排在前面）。"""
+    rows = conn.execute(
+        "SELECT id, remark, created_at FROM callback_ids WHERE username=? "
+        "ORDER BY created_at DESC, id ASC",
+        (username,),
+    ).fetchall()
+    return [
+        {"id": r["id"], "remark": r["remark"] or "", "created_at": r["created_at"]}
+        for r in rows
+    ]
+
+
+def _callback_payload(conn, username: str) -> dict:
+    """账号侧统一响应：enabled 表示是否绑定了任意回调 ID（列表为空即未开启）。"""
+    items = _callback_ids_of(conn, username)
+    return {"enabled": bool(items), "ids": items}
 
 
 async def _parse_post_body(request: Request) -> "dict | str":
@@ -309,20 +362,36 @@ async def _handle_callback_impl(
     project: str,
     ip: str,
 ) -> JSONResponse:
+    cid = (id or "").strip()
+    # 一次查询即可拿到「归属账号 + 备注 + 该账号 SMTP 配置」；查不到 id 即无效。
     with get_conn() as conn:
-        cred = conn.execute(
-            "SELECT username, smtp_user, smtp_pass, notify_email FROM smtp_creds WHERE callback_id=?",
-            (id,),
+        owner = conn.execute(
+            "SELECT username, remark FROM callback_ids WHERE id=?", (cid,)
         ).fetchone()
-    if cred is None:
+        cred = None
+        if owner is not None:
+            smtp = conn.execute(
+                "SELECT username, smtp_user, smtp_pass, notify_email FROM smtp_creds WHERE username=?",
+                (owner["username"],),
+            ).fetchone()
+            # 账号从未配置过 SMTP 时该行可能不存在：用空值占位，交给下方统一判定「发不出去」
+            cred = dict(smtp) if smtp else {
+                "username": owner["username"],
+                "smtp_user": "",
+                "smtp_pass": "",
+                "notify_email": "",
+            }
+    if owner is None:
         # 无效 ID：无法归属到任何账号，保留一条匿名请求日志（仅服务器/数据库可见），
         # 与旧行为一致，网页操作日志页不展示（username 为空）
         log_action(
             "外部回调触发", username=None, method=method, path=path, status=403,
-            ip=ip, detail="无效的回调 ID",
+            ip=ip, detail=f"无效的回调 ID：{_clip(cid, 80)}",
         )
         return JSONResponse(status_code=403, content={"ok": False, "detail": "无效的回调 ID"})
-    username = cred["username"]
+    username = owner["username"]
+    remark = owner["remark"] or ""
+    id_label = _id_label(cid, remark)
 
     # 实际发信时的邮件主题/正文（含空值兜底），与收件人收到的邮件一致；
     # raw 则是请求携带的原始参数，便于对照"调用方传了什么"与"邮件发出了什么"
@@ -340,7 +409,7 @@ async def _handle_callback_impl(
     if not (cred["smtp_user"] and cred["smtp_pass"] and make_rcpt(dict(cred))):
         # 收件邮箱留空时不拦：发送时回落到发件邮箱。只有“发件邮箱/授权码缺失”、
         # 或连收件人都无法确定（发件邮箱也为空）时才发不出去，直接返回明确原因。
-        _log_trigger(400, f"该账号未配置可用的发件邮箱/授权码（未发信）；{raw}")
+        _log_trigger(400, f"{id_label}；该账号未配置可用的发件邮箱/授权码（未发信）；{raw}")
         return JSONResponse(
             status_code=400,
             content={"ok": False, "detail": "该账号未配置可用的发件邮箱或授权码，无法发送（请在设置页填写发件邮箱与 SMTP 授权码）"},
@@ -349,7 +418,7 @@ async def _handle_callback_impl(
     target = (dst or "").strip()
     if target and not _is_valid_email(target):
         # dst 非法：不发送正文邮件，向账号收件邮箱回显报错
-        _log_trigger(400, f"dst 收件邮箱格式不正确，未发送；{raw}")
+        _log_trigger(400, f"{id_label}；dst 收件邮箱格式不正确，未发送；{raw}")
         await _echo_error(
             cred, title=title, content=content, target=target,
             reason="dst 邮箱格式不正确", ip=ip, username=username,
@@ -365,9 +434,9 @@ async def _handle_callback_impl(
         log_action(
             "email_fail", username=username, method=method, path=path, status=500,
             ip=ip,
-            detail=f"回调发送失败 收件 {to}；邮件标题：{_clip(subject,200)}；邮件正文：{_clip(body,600)}；错误：{_clip(str(exc),300)}",
+            detail=f"回调发送失败 收件 {to}；{id_label}；邮件标题：{_clip(subject,200)}；邮件正文：{_clip(body,600)}；错误：{_clip(str(exc),300)}",
         )
-        _log_trigger(500, f"回调发送失败 收件 {to}；{raw}")
+        _log_trigger(500, f"{id_label}；回调发送失败 收件 {to}；{raw}")
         reason = f"邮件发送失败：{exc}{_smtp_dns_hint(exc)}"
         await _echo_error(
             cred, title=title, content=content, target=to,
@@ -381,11 +450,11 @@ async def _handle_callback_impl(
             content={"ok": False, "detail": "邮件发送失败", "task_queued": queued},
         )
 
-    _log_trigger(200, f"回调通知 收件 {to}；{raw}")
+    _log_trigger(200, f"{id_label}；回调通知 收件 {to}；{raw}")
     log_action(
         "email_send", username=username, method=method, path=path, status=200,
         ip=ip,
-        detail=f"回调通知 收件 {to}；邮件标题：{_clip(subject,200)}；邮件正文：{_clip(body,600)}",
+        detail=f"回调通知 收件 {to}；{id_label}；邮件标题：{_clip(subject,200)}；邮件正文：{_clip(body,600)}",
     )
     queued = _enqueue_task(username, title, content, project, ip, method, path)
     return JSONResponse(content={"ok": True, "sent_to": to, "task_queued": queued})
@@ -428,8 +497,9 @@ async def callback_get(
     dst: str = Query(default=""),
     project: str = Query(default=""),
 ):
-    """公开回调入口（GET）：?id=随机数&title=主题&content=正文&dst=可选收件邮箱&project=可选项目名；
-    title/content/dst/project 支持常见别名（如 ?body=正文&subject=主题&to=收件邮箱&project_name=项目名）"""
+    """公开回调入口（GET）：?id=回调ID&title=主题&content=正文&dst=可选收件邮箱&project=可选项目名；
+    title/content/dst/project 支持常见别名（如 ?body=正文&subject=主题&to=收件邮箱&project_name=项目名）
+    """
     # 读取全部查询参数（含未声明的别名键，如 body/subject/to），再按别名提取
     params = dict(request.query_params)
     params.setdefault("title", title)
@@ -450,7 +520,8 @@ async def callback_post(
     外部系统常把 project 等简单字段拼在 URL、正文放请求体，这种写法同样生效。
     支持常见字段别名（如 body/text/message/subject/project_name），可自动下探嵌套对象；
     未命中内容字段时兜底为整个请求体文本（方案3）。
-    带 project 时在发信之后额外投递一条远程任务。"""
+    带 project 时在发信之后额外投递一条远程任务。
+    """
     data = await _parse_post_body(request)
     body_id = str(data.get("id", "")) if isinstance(data, dict) else ""
     # 查询串参数：只取出与回调字段相关的键参与归一化（含 id 也没关系，提取时不会被误用）
@@ -470,39 +541,86 @@ async def callback_post(
 
 @router.get("/callback/info")
 def get_callback_info(response: Response, username: str = Depends(get_username)):
-    """查询当前账号回调开关状态与 ID；敏感配置，禁止缓存。关闭（无 ID）时不自动生成。"""
+    """查询当前账号的全部回调 ID（含备注）；敏感配置，禁止缓存。空列表 = 未开启回调。"""
     response.headers["Cache-Control"] = "no-store"
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT callback_id FROM smtp_creds WHERE username=?", (username,)
+        return _callback_payload(conn, username)
+
+
+@router.post("/callback/ids")
+def add_callback_id(
+    body: CallbackIdAddRequest,
+    response: Response,
+    username: str = Depends(get_username),
+):
+    """添加一个自定义回调 ID（可带备注）。id 全站唯一（大小写敏感），支持任意字符，长度 1-64。"""
+    response.headers["Cache-Control"] = "no-store"
+    cid, err = _clean_callback_id(body.id)
+    if err:
+        return JSONResponse(status_code=400, content={"ok": False, "detail": err})
+    remark, rerr = _clean_remark(body.remark)
+    if rerr:
+        return JSONResponse(status_code=400, content={"ok": False, "detail": rerr})
+    with get_conn() as conn:
+        owner = conn.execute("SELECT username FROM callback_ids WHERE id=?", (cid,)).fetchone()
+        if owner is not None:
+            detail = (
+                "该回调 ID 你已添加过，无需重复添加"
+                if owner["username"] == username
+                else "该回调 ID 已被其他账号占用，请换一个"
+            )
+            return JSONResponse(status_code=409, content={"ok": False, "detail": detail})
+        count = conn.execute(
+            "SELECT COUNT(1) AS c FROM callback_ids WHERE username=?", (username,)
+        ).fetchone()["c"]
+        if count >= CALLBACK_ID_LIMIT:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "detail": f"最多绑定 {CALLBACK_ID_LIMIT} 个回调 ID，请先删除不用的"},
+            )
+        now = datetime.now(_TZ).isoformat(timespec="seconds")
+        try:
+            conn.execute(
+                "INSERT INTO callback_ids (id, username, remark, created_at) VALUES (?,?,?,?)",
+                (cid, username, remark, now),
+            )
+        except sqlite3.IntegrityError:
+            # 并发窗口：上面查重之后、写入之前恰好被别的账号抢先添加同名 ID。
+            # 唯一主键会挡住重复写入，这里翻译成同样的 409，而不是 500。
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "detail": "该回调 ID 已被其他账号占用，请换一个"},
+            )
+        payload = _callback_payload(conn, username)
+    log_action(
+        "添加回调ID", username=username, method="POST", path="/api/callback/ids", status=200,
+        detail=f"新增 {_id_label(cid, remark)}",
+    )
+    return {"ok": True, **payload}
+
+
+@router.delete("/callback/ids")
+def remove_callback_id(
+    response: Response,
+    id: str = Query(default=""),
+    username: str = Depends(get_username),
+):
+    """删除一个回调 ID（删除后该 ID 立即失效，无法再触发任何通知）。"""
+    response.headers["Cache-Control"] = "no-store"
+    cid, err = _clean_callback_id(id)
+    if err:
+        return JSONResponse(status_code=400, content={"ok": False, "detail": err})
+    with get_conn() as conn:
+        owner = conn.execute(
+            "SELECT username, remark FROM callback_ids WHERE id=?", (cid,)
         ).fetchone()
-        cid = row["callback_id"] if row else ""
-    return {"enabled": bool(cid), "id": cid or None}
-
-
-@router.post("/callback/open")
-def open_callback(response: Response, username: str = Depends(get_username)):
-    """开启消息通知回调：随机生成全新 ID 并落库（旧 ID 立即作废）。"""
-    response.headers["Cache-Control"] = "no-store"
-    with get_conn() as conn:
-        cid = _gen_callback_id(conn)
-        conn.execute(
-            """INSERT INTO smtp_creds (username, smtp_user, smtp_pass, notify_email, callback_id)
-               VALUES (?, '', '', '', ?)
-               ON CONFLICT(username) DO UPDATE SET callback_id=excluded.callback_id""",
-            (username, cid),
-        )
-    log_action("开启消息通知回调", username=username, method="POST", path="/api/callback/open", status=200)
-    return {"enabled": True, "id": cid}
-
-
-@router.post("/callback/close")
-def close_callback(response: Response, username: str = Depends(get_username)):
-    """关闭消息通知回调：清空回调 ID，旧 ID 立即失效，外部调用无法命中任何账号。"""
-    response.headers["Cache-Control"] = "no-store"
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE smtp_creds SET callback_id=NULL WHERE username=?", (username,)
-        )
-    log_action("关闭消息通知回调", username=username, method="POST", path="/api/callback/close", status=200)
-    return {"enabled": False, "id": None}
+        if owner is None or owner["username"] != username:
+            return JSONResponse(status_code=404, content={"ok": False, "detail": "未找到该回调 ID"})
+        remark = owner["remark"] or ""
+        conn.execute("DELETE FROM callback_ids WHERE id=? AND username=?", (cid, username))
+        payload = _callback_payload(conn, username)
+    log_action(
+        "删除回调ID", username=username, method="DELETE", path="/api/callback/ids", status=200,
+        detail=f"删除 {_id_label(cid, remark)}",
+    )
+    return {"ok": True, **payload}

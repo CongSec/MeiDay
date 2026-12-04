@@ -45,8 +45,10 @@ ACTION_LABELS = {
     ("GET", "/api/callback"): "外部回调触发",
     ("POST", "/api/callback"): "外部回调触发",
     ("GET", "/api/callback/info"): "查询回调设置",
-    ("POST", "/api/callback/open"): "开启消息通知回调",
-    ("POST", "/api/callback/close"): "关闭消息通知回调",
+    # 回调 ID 的添加/删除由路由自行写带 id/备注的详细日志（见 main._SKIP_PATHS），
+    # 这里保留标签仅用于无身份/异常请求的兜底记录。
+    ("POST", "/api/callback/ids"): "添加回调 ID",
+    ("DELETE", "/api/callback/ids"): "删除回调 ID",
     # 远程任务投递（消息通知回调带「项目」字段时）：claim 是 2 秒级轮询，不能逐条记请求日志，
     # 因此认领本身不落请求审计（由 services/pending_tasks 在入队/落库/失败时记录业务动作）；
     # 被拒（只读端误调）仍记一条，便于排查。

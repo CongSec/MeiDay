@@ -74,8 +74,10 @@ _SKIP_PATHS = {
     # 中心公告未读查询：同样随同步轮询每 2 秒请求一次，跳过避免刷屏
     "/api/announcements/unread",
     # 消息通知回调：请求级日志改由 /api/callback 路由自行写入并归属到对应账号
-    # （含标题/正文），中间件跳过，避免再产生一条无用户的匿名重复记录
+    # （含标题/正文/命中的回调 ID 与备注），中间件跳过，避免再产生一条无用户的匿名重复记录；
+    # 回调 ID 的增删改同样由路由写带 id/备注的详细日志
     "/api/callback",
+    "/api/callback/ids",
     # 远程任务认领：跟随 2 秒同步轮询高频请求，逐条记请求日志会刷爆 LogsView；
     # 入队/落库/失败由 services/pending_tasks 自行写业务日志
     "/api/pending-tasks/claim",

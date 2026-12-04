@@ -464,6 +464,39 @@ class QuickDurationsRequest(BaseModel):
         return sorted(out)
 
 
+# ---------- 消息通知回调 ID（一个账号可绑定多个自定义 ID，每条带备注）----------
+
+# 回调 ID 规则（与前端设置页文案一致）：
+# - 允许任意字符（中文/符号/emoji 均可），首尾空格由服务端去掉；
+# - 长度 1-64；全站唯一（大小写敏感，AAAA 与 aaaa 视为不同 ID）；
+# - 单账号最多绑定 50 个，避免一次查询/列表渲染被无限放大。
+# 含 # & + 等字符时，调用方需按 URL 编码（如 %23/%26/%2B）才能正确传输。
+CALLBACK_ID_MAX_LEN = 64
+CALLBACK_ID_LIMIT = 50
+CALLBACK_REMARK_MAX_LEN = 100
+
+
+class CallbackIdAddRequest(BaseModel):
+    """添加回调 ID：id 自定义（规则见上），remark 为可选备注。
+
+    备注只在添加时写入，之后不提供修改接口（要换备注就删掉重新添加）。
+    """
+    id: str = ""
+    remark: str = ""
+
+    @field_validator("id", "remark", mode="before")
+    @classmethod
+    def _coerce_text(cls, v):
+        """容错：外部脚本可能把纯数字 id 当 JSON number 传，统一转成字符串再校验。"""
+        if v is None:
+            return ""
+        if isinstance(v, bool):
+            return str(v).lower()
+        if isinstance(v, (int, float)):
+            return str(v)
+        return v
+
+
 # ---------- 同步协调中心 ----------
 
 # 客户端可上报的资源类型（与前端 store 一一对应）

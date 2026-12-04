@@ -430,17 +430,17 @@ export const api = {
   getSyncState(since = 0) {
     return request<SyncState>('GET', `/api/sync/state?since=${since}`, undefined, undefined, { timeoutMs: 5000 })
   },
-  /** 消息通知回调：查询当前账号开关状态与回调 ID（关闭时不返回 ID） */
+  /** 消息通知回调：查询当前账号绑定的全部回调 ID（含备注；空列表即未开启） */
   getCallbackInfo() {
     return request<CallbackInfo>('GET', '/api/callback/info')
   },
-  /** 消息通知回调：开启并随机生成全新回调 ID（旧 ID 立即作废） */
-  openCallback() {
-    return request<CallbackInfo>('POST', '/api/callback/open')
+  /** 消息通知回调：添加一个自定义回调 ID（可带备注；id 全站唯一，支持任意字符） */
+  addCallbackId(id: string, remark: string) {
+    return request<CallbackInfo>('POST', '/api/callback/ids', { id, remark })
   },
-  /** 消息通知回调：关闭并清空回调 ID（旧 ID 立即失效） */
-  closeCallback() {
-    return request<CallbackInfo>('POST', '/api/callback/close')
+  /** 消息通知回调：删除一个回调 ID（删除后该地址立即失效） */
+  removeCallbackId(id: string) {
+    return request<CallbackInfo>('DELETE', `/api/callback/ids?id=${encodeURIComponent(id)}`)
   },
   /** 远程任务投递：认领待写进 OSS 的任务（只有网页端/APP 可认领；桌面小组件只读，会被拒）。
    *  同一行同一时刻只会被一个端拿到，避免多端同时写入产生重复任务。
@@ -494,10 +494,17 @@ export interface AnnouncementItem {
   created_at: string
 }
 
-/** 消息通知回调信息：enabled 为开关状态；关闭（未开启）时 id 为 null */
+/** 一条回调 ID：id 为外部调用时传的值，remark 仅用于账号侧区分用途 */
+export interface CallbackId {
+  id: string
+  remark: string
+  created_at: string
+}
+
+/** 消息通知回调信息：enabled 表示是否绑定了任意回调 ID；ids 为该账号的全部回调 ID */
 export interface CallbackInfo {
   enabled: boolean
-  id: string | null
+  ids: CallbackId[]
 }
 
 /** 远程任务投递条目（消息通知回调带 project 项目名时由服务端暂存）：
