@@ -3,10 +3,14 @@
 """
 MeiDay 一键构建脚本 (Windows)
 ==============================
-一键产出 (默认输出到 <脚本目录>/output/):
+可产出 (默认输出到 <脚本目录>/output/):
     - MeiDay.apk     Android 客户端 (frontend -> Capacitor -> Gradle debug APK)
     - package.zip    思源插件     (frontend build:plugin -> meiday-siyuan-plugin -> webpack)
     - MeiDay.exe     桌面小组件   (widget -> PyInstaller)
+
+启动时会先列出三个端让你选编号（回车 = 4 全部构建），只构建选中的那个：
+环境检测和旧产物清理也都跟着选择走 —— 选桌面组件就不会去查 JDK / Android SDK，
+也不会顺手删掉你上次打好的 APK。
 
 设计约定（按需求确认）:
     1. Windows 专用，但换电脑/换目录都能构建：所有路径相对脚本目录解析，
@@ -20,8 +24,8 @@ MeiDay 一键构建脚本 (Windows)
        为准，构建时不再自动覆盖；发新版前请手动修改这两个文件的 version 字段。
     6. 只产出 output 文件夹，不自动部署到思源。
 用法:
-    python build.py           # 完整一键构建
-    python build.py --check   # 只做环境/配置/仓库检查，不构建
+    python build.py           # 启动后先选端，再构建（直接回车 = 全部构建）
+    python build.py --check   # 只做环境/配置/仓库检查，不构建（同样先选端）
 """
 
 from __future__ import annotations
@@ -57,7 +61,86 @@ DEFAULT_CONFIG = {
 }
 
 CONFIG_NAME = "build.config.json"
-OUTPUT_ARTIFACTS = ("MeiDay.apk", "package.zip", "MeiDay.exe")
+
+# ---------------------------------------------------------------------------
+# 端（构建目标）定义
+# ---------------------------------------------------------------------------
+# 构建顺序：APK -> 插件 -> 桌面组件
+TARGET_ORDER = ("apk", "plugin", "widget")
+
+# 每个端对应的产物文件名
+TARGET_ARTIFACT = {
+    "apk": "MeiDay.apk",
+    "plugin": "package.zip",
+    "widget": "MeiDay.exe",
+}
+
+# 每个端的显示名
+TARGET_LABELS = {
+    "apk": "Android APK",
+    "plugin": "思源插件",
+    "widget": "桌面组件",
+}
+
+# 菜单选项：编号 -> (端, 名称, 说明)
+MENU_ENTRIES = (
+    ("1", "apk", TARGET_LABELS["apk"], "手机安装包 MeiDay.apk"),
+    ("2", "plugin", TARGET_LABELS["plugin"], "插件包 package.zip"),
+    ("3", "widget", TARGET_LABELS["widget"], "桌面程序 MeiDay.exe"),
+    ("4", "all", "全部构建", "三个一起做"),
+)
+
+# 每个端构建前需要检测的工具（"all" 即三者合集，git 另在需要 clone 时补查）
+TARGET_TOOLS = {
+    "apk": ("node", "npm", "jdk", "android_sdk"),
+    "plugin": ("node", "npm"),
+    "widget": ("python", "pip", "node", "npm"),
+    "all": ("python", "pip", "node", "npm", "jdk", "android_sdk"),
+}
+
+TOOL_NAMES = {
+    "git": "git",
+    "node": "node",
+    "npm": "npm",
+    "python": "python",
+    "pip": "pip",
+    "jdk": "JDK (java)",
+    "android_sdk": "Android SDK",
+}
+
+TOOL_GUIDES = {
+    "git": "https://git-scm.com/download/win",
+    "node": "https://nodejs.org/ (LTS 版本，建议 20+)",
+    "npm": "随 Node.js 一起安装，请重装 Node.js",
+    "python": "https://www.python.org/downloads/ (3.10+，安装时勾选 Add to PATH)",
+    "pip": "随 Python 安装；若缺失运行: python -m ensurepip --upgrade",
+    "jdk": "https://adoptium.net/ (推荐 JDK 21，Capacitor 8 需要 17+)",
+    "android_sdk": "安装 Android Studio (https://developer.android.com/studio) 或设置环境变量 ANDROID_HOME 指向 SDK 目录",
+}
+
+
+def targets_of(target: str) -> list[str]:
+    """把菜单选择展开成实际要构建的端列表。"""
+    return list(TARGET_ORDER) if target == "all" else [target]
+
+
+def artifacts_of(targets: list[str]) -> list[str]:
+    """本次会产出的文件（去重、按构建顺序）。"""
+    names: list[str] = []
+    for t in targets:
+        name = TARGET_ARTIFACT[t]
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def required_tools(targets: list[str], need_git: bool) -> list[str]:
+    """本次构建需要的工具清单（去重保序）。"""
+    tools: list[str] = ["git"] if need_git else []
+    for t in targets:
+        tools.extend(TARGET_TOOLS[t])
+    # 去重且保持顺序
+    return list(dict.fromkeys(tools))
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +166,19 @@ def npm_cmd() -> str:
 
 def python_cmd() -> str:
     return sys.executable
+
+
+def tool_probe(key: str) -> list[str]:
+    """工具的探测命令（延迟构造，npm/python 的命令名依赖运行环境）。"""
+    probes = {
+        "git": ["git", "--version"],
+        "node": ["node", "--version"],
+        "npm": [npm_cmd(), "--version"],
+        "python": [python_cmd(), "--version"],
+        "pip": [python_cmd(), "-m", "pip", "--version"],
+        "jdk": ["java", "-version"],
+    }
+    return probes[key]
 
 
 def try_get_output(cmd: list[str]) -> str | None:
@@ -157,6 +253,39 @@ def resolve_output_dir(root: Path, cfg_path_val: str) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# 选择要构建的端
+# ---------------------------------------------------------------------------
+def prompt_target() -> str:
+    """启动时列出可选端，返回 "apk"/"plugin"/"widget"/"all"。
+
+    直接回车（或读不到输入，例如被别的脚本调用）按"全部构建"处理；
+    输入非法编号只提示并重新问，不会退出。
+    """
+    log("")
+    log("请选择要构建的端，输入编号后回车：")
+    for num, _key, label, hint in MENU_ENTRIES:
+        log(f"  {num}) {label}  —— {hint}")
+    log("")
+    log("直接回车 = 4) 全部构建")
+
+    while True:
+        try:
+            raw = input("请输入 [1-4] : ")
+        except EOFError:
+            log("[选择] 未读取到输入，按 4) 全部构建 继续。")
+            return "all"
+        ans = raw.strip()
+        if not ans:
+            log("[选择] 未输入编号，按 4) 全部构建 继续。")
+            return "all"
+        for num, key, label, _hint in MENU_ENTRIES:
+            if ans == num:
+                log(f"[选择] 本次构建：{label}")
+                return key
+        log(f"[选择] “{ans}” 不是 1-4 的编号，请重新输入。")
+
+
+# ---------------------------------------------------------------------------
 # 环境检测（只检测，不安装）
 # ---------------------------------------------------------------------------
 def detect_android_sdk() -> str | None:
@@ -175,36 +304,28 @@ def detect_android_sdk() -> str | None:
     return None
 
 
-def check_env() -> bool:
-    log("==> [1/4] 检测构建环境")
+def check_env(tools: list[str]) -> bool:
+    """只检测本次要构建的端真正需要的工具。"""
+    log(f"==> [1/4] 检测构建环境（本次需要：{'、'.join(TOOL_NAMES[t] for t in tools)}）")
     missing: list[tuple[str, str]] = []  # (名称, 安装指引)
 
-    def need(name: str, probe: list[str], guide: str) -> None:
-        out = try_get_output(probe)
+    def need(key: str) -> None:
+        name = TOOL_NAMES[key]
+        if key == "android_sdk":
+            sdk = detect_android_sdk()
+            if sdk:
+                log(f"  [OK] {name}: {sdk}")
+            else:
+                missing.append((name, TOOL_GUIDES[key]))
+            return
+        out = try_get_output(tool_probe(key))
         if out:
             log(f"  [OK] {name}: {out.splitlines()[0]}")
         else:
-            missing.append((name, guide))
+            missing.append((name, TOOL_GUIDES[key]))
 
-    need("git", ["git", "--version"], "https://git-scm.com/download/win")
-    need("node", ["node", "--version"], "https://nodejs.org/ (LTS 版本，建议 20+)")
-    need("npm", [npm_cmd(), "--version"], "随 Node.js 一起安装，请重装 Node.js")
-
-    # Python（优先当前解释器，其次系统 python / py）
-    py = sys.executable
-    need("python", [py, "--version"], "https://www.python.org/downloads/ (3.10+，安装时勾选 Add to PATH)")
-    need("pip", [py, "-m", "pip", "--version"], "随 Python 安装；若缺失运行: python -m ensurepip --upgrade")
-
-    need("JDK (java)", ["java", "-version"], "https://adoptium.net/ (推荐 JDK 21，Capacitor 8 需要 17+)")
-
-    sdk = detect_android_sdk()
-    if sdk:
-        log(f"  [OK] Android SDK: {sdk}")
-    else:
-        missing.append(
-            ("Android SDK",
-             "安装 Android Studio (https://developer.android.com/studio) 或设置环境变量 ANDROID_HOME 指向 SDK 目录")
-        )
+    for key in tools:
+        need(key)
 
     if missing:
         log("\n[失败] 以下环境项缺失，请先安装后再运行：\n")
@@ -287,9 +408,10 @@ def ensure_python_deps(requirements_txt: Path, label: str) -> None:
 # ---------------------------------------------------------------------------
 # 各产物构建
 # ---------------------------------------------------------------------------
-def clean_old_artifacts(output_dir: Path) -> None:
+def clean_old_artifacts(output_dir: Path, targets: list[str]) -> None:
+    """只清理本次要构建的产物，其它端的旧文件保持不动。"""
     output_dir.mkdir(parents=True, exist_ok=True)
-    for name in OUTPUT_ARTIFACTS:
+    for name in artifacts_of(targets):
         f = output_dir / name
         if f.exists():
             f.unlink()
@@ -380,6 +502,12 @@ def main() -> None:
         pass
 
     root = Path(__file__).resolve().parent
+
+    # 0. 先让用户选要构建哪个端（在环境检测之前，因为检测范围随选择而变）
+    target = prompt_target()
+    targets = targets_of(target)
+    log("")
+
     cfg = load_config(root)
     meiday_dir = resolve_meiday_dir(root, cfg["paths"]["meiday_dir"])
     plugin_dir = resolve_plugin_dir(root, cfg["paths"]["plugin_dir"])
@@ -389,14 +517,21 @@ def main() -> None:
     log(f"[配置] MeiDay 目录 : {meiday_dir}")
     log(f"[配置] 插件目录    : {plugin_dir}")
     log(f"[配置] 输出目录    : {output_dir}")
+    log(f"[配置] 本次构建    : {'、'.join(TARGET_LABELS[t] for t in targets)}")
 
-    # 1. 环境检测
-    if not check_env():
+    # 已存在仓库就不需要 git；只有要 clone 时才把它纳入检测
+    need_git = not ((meiday_dir / "frontend").is_dir() and (meiday_dir / "widget").is_dir())
+
+    # 1. 环境检测（只查本次要构建的端需要的工具）
+    if not check_env(required_tools(targets, need_git)):
         sys.exit(1)
 
     # 2. 仓库/目录就绪（插件目录已并入主仓库，不再单独 clone）
     ensure_meiday_repo(meiday_dir, cfg["repos"]["meiday"])
-    ensure_plugin_dir(plugin_dir)
+    if "plugin" in targets:
+        ensure_plugin_dir(plugin_dir)
+    else:
+        log("  [skip] 本次不构建插件，跳过插件目录检查")
 
     frontend_dir = meiday_dir / "frontend"
     widget_dir = meiday_dir / "widget"
@@ -406,20 +541,24 @@ def main() -> None:
     os.environ["__CFG_CDN"] = cfg["frontend"].get("cdn_base", "")
 
     if "--check" in sys.argv:
-        log("\n[--check] 环境、配置、仓库检查全部通过，未执行构建。")
+        log(f"\n[--check] 已按选择（{'、'.join(TARGET_LABELS[t] for t in targets)}）检查环境、配置与仓库，未执行构建。")
         return
 
-    clean_old_artifacts(output_dir)
+    # 3. 依赖 + 构建（只跑选中的端，顺序仍是 APK -> 插件 -> 组件）
+    clean_old_artifacts(output_dir, targets)
 
-    # 3. 依赖 + 构建
-    ensure_npm_deps(frontend_dir, "frontend")
-    build_apk(frontend_dir, output_dir)
-    build_plugin(frontend_dir, plugin_dir, output_dir)
-    build_widget(widget_dir, output_dir)
+    if "apk" in targets or "plugin" in targets:
+        ensure_npm_deps(frontend_dir, "frontend")
+    if "apk" in targets:
+        build_apk(frontend_dir, output_dir)
+    if "plugin" in targets:
+        build_plugin(frontend_dir, plugin_dir, output_dir)
+    if "widget" in targets:
+        build_widget(widget_dir, output_dir)
 
-    # 4. 汇总
+    # 4. 汇总（只列本次构建的产物，未构建的不报"缺失"）
     log("\n==> [4/4] 构建完成，产物如下：")
-    for name in OUTPUT_ARTIFACTS:
+    for name in artifacts_of(targets):
         f = output_dir / name
         if f.is_file():
             size_kb = f.stat().st_size / 1024

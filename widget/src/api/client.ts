@@ -216,15 +216,6 @@ export interface LoginResponse {
   encrypted_creds: string | null
 }
 
-export interface OssCheckResult {
-  ok: boolean
-  cors_configured: boolean | null
-  code: string | number | null
-  status: number | null
-  message: string | null
-  request_id: string | null
-}
-
 /** 同步协调中心：客户端可上报的资源类型（与各 store 一一对应） */
 export type SyncResType = 'profile' | 'tasks' | 'trash' | 'repeats' | 'stats' | 'today_order'
 export interface SyncChangeItem {
@@ -253,9 +244,6 @@ export const api = {
   },
   me() {
     return request<MeResponse>('GET', '/api/me')
-  },
-  checkOss(body: { oss_ak: string; oss_sk: string; bucket: string; endpoint: string }) {
-    return request<OssCheckResult>('POST', '/api/credentials/oss-check', body)
   },
   reportSyncChanges(events: SyncChangeItem[]) {
     return request<{ ok: true; version: number; ids: number[] }>('POST', '/api/sync/report', { events }, undefined, { silent: true })

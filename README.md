@@ -249,7 +249,8 @@ Copy-Item ".\meiday-siyuan-plugin\dist\*" `
 # ④ 完全退出思源再打开 ← 必须重启，思源不热加载
 ```
 
-> 提示:直接运行 `python build.py` 会自动完成上述全部步骤,输出 `output/package.zip`。
+> 提示:直接运行 `python build.py`(或双击 `build.bat`)会自动完成上述全部步骤,输出 `output/package.zip`。
+> 启动后会先让你选要构建哪个端(1 = Android APK、2 = 思源插件、3 = 桌面组件、4 = 全部构建,直接回车即全部),只构建选中的那个。
 
 ## Docker 部署（后端）
 

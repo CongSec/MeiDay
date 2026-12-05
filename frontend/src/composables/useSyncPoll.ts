@@ -7,6 +7,7 @@ import { useStatsStore } from '@/stores/stats'
 import { idbGet, idbPut } from '@/utils/idb'
 import { flushPendingSyncReports } from '@/utils/syncReport'
 import { drainPendingTasks, forcePendingTasksNextRound, hasUnfinishedPendingTasks } from './usePendingTasks'
+import { refreshAiEnabled, scanPendingTaskTitles } from '@/utils/aiNaming'
 
 /**
  * 同步协调轮询：每隔固定间隔向中心服务器查询"总版本号 + 变更列表"，
@@ -195,6 +196,8 @@ async function pollOnce(): Promise<boolean> {
       if (state.pending_remote === undefined) forcePendingTasksNextRound()
       await drainPendingTasks()
     }
+    // AI 起名补扫：只捡「带标记 + 24 小时内新建 + 名字仍空」的任务（内部限频，每轮成本极低）
+    void scanPendingTaskTitles()
     let pulledAll = true
     let cursor = cur
     if (state.full_sync) {
@@ -272,6 +275,8 @@ export function startSyncPoll(): void {
   stopped = false
   active.value = true
   intervalMs = POLL_INTERVAL_MS
+  // AI 起名总开关：登录/刷新后先确认一次（缓存 5 分钟），避免关掉开关后仍发请求
+  void refreshAiEnabled()
   // F0/F1：进入追平状态——首轮轮询及后续逐批追平期间，加载/同步路径的自动写回
   //（今日顺序对账、归档、物化、自愈、合并写回）一律推迟，追平完成由 finalizeSyncCatchUp 收敛
   catchUpStartedAt = Date.now()

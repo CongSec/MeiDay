@@ -78,10 +78,15 @@ const FIELD_ORDER: (keyof CredFields)[] = [
   'smtpUser',
   'smtpPass',
   'notifyEmail',
+  // AI 自动起名（新字段，追加在末尾）：老版本加密的密文里没有这三段，
+  // decryptCreds 会按索引缺失回落成空串，因此老数据能正常读、只是 AI 三项为空。
+  'aiBaseUrl',
+  'aiModel',
+  'aiKey',
 ]
 
 export async function encryptCreds(userKey: CryptoKey, fields: CredFields): Promise<string> {
-  const ciphers = await Promise.all(FIELD_ORDER.map((k) => encryptField(userKey, fields[k])))
+  const ciphers = await Promise.all(FIELD_ORDER.map((k) => encryptField(userKey, fields[k] ?? '')))
   return JSON.stringify({ v: 1, fields: ciphers })
 }
 
@@ -90,7 +95,8 @@ export async function decryptCreds(userKey: CryptoKey, payload: string): Promise
   const plains = await Promise.all(fields.map((f) => decryptField(userKey, f)))
   const out = {} as CredFields
   FIELD_ORDER.forEach((k, i) => {
-    out[k] = plains[i]
+    // 老版本密文字段数少于 FIELD_ORDER：缺失的尾部字段回落为空串（向后兼容的关键）
+    out[k] = plains[i] ?? ''
   })
   return out
 }

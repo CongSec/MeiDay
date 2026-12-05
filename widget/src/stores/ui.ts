@@ -7,7 +7,6 @@ export interface OssErrorInfo {
   status: number | null
   message: string | null
   request_id: string | null
-  cors_configured: boolean | null
   bucket: string
   endpoint: string
 }

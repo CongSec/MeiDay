@@ -11,8 +11,8 @@ def _load_prefs(username: str) -> NotifyPrefs:
     """读取某账号的安全邮件通知开关；未配置时返回全默认（全部开启）。"""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT login_success, login_failed, diary_unlock_success, diary_unlock_failed "
-            "FROM notify_prefs WHERE username=?",
+            "SELECT login_success, login_failed, diary_unlock_success, diary_unlock_failed, "
+            "ai_title_enabled FROM notify_prefs WHERE username=?",
             (username,),
         ).fetchone()
     if row is None:
@@ -22,6 +22,7 @@ def _load_prefs(username: str) -> NotifyPrefs:
         login_failed=bool(row["login_failed"]),
         diary_unlock_success=bool(row["diary_unlock_success"]),
         diary_unlock_failed=bool(row["diary_unlock_failed"]),
+        ai_title_enabled=bool(row["ai_title_enabled"]),
     )
 
 
@@ -48,23 +49,27 @@ def update_notify_prefs(body: NotifyPrefsRequest, response: Response, username: 
         cur["diary_unlock_success"] = body.diary_unlock_success
     if body.diary_unlock_failed is not None:
         cur["diary_unlock_failed"] = body.diary_unlock_failed
+    if body.ai_title_enabled is not None:
+        cur["ai_title_enabled"] = body.ai_title_enabled
     # 查看密钥、日记改密/导出/导入/删除通知不支持关闭：后端始终强制开启。
     # 前端只在隐私日记系统内暴露“进入成功/进入失败”两个开关（仅藏入口，不强制服务端）。
     with get_conn() as conn:
         conn.execute(
             """INSERT INTO notify_prefs (username, login_success, login_failed, key_view,
-                                         diary_unlock_success, diary_unlock_failed)
-               VALUES (?,?,?,1,?,?)
+                                         diary_unlock_success, diary_unlock_failed, ai_title_enabled)
+               VALUES (?,?,?,1,?,?,?)
                ON CONFLICT(username) DO UPDATE SET
                    login_success=excluded.login_success,
                    login_failed=excluded.login_failed,
                    key_view=1,
                    diary_unlock_success=excluded.diary_unlock_success,
-                   diary_unlock_failed=excluded.diary_unlock_failed""",
+                   diary_unlock_failed=excluded.diary_unlock_failed,
+                   ai_title_enabled=excluded.ai_title_enabled""",
             (username,
              1 if cur["login_success"] else 0,
              1 if cur["login_failed"] else 0,
              1 if cur["diary_unlock_success"] else 0,
-             1 if cur["diary_unlock_failed"] else 0),
+             1 if cur["diary_unlock_failed"] else 0,
+             1 if cur["ai_title_enabled"] else 0),
         )
     return NotifyPrefs(**cur)

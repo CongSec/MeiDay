@@ -258,6 +258,8 @@ export interface NotifyPrefs {
   /** 隐私日记「进入成功 / 进入失败」通知开关（默认开，仅进入日记后可在日记设置里开关） */
   diary_unlock_success: boolean
   diary_unlock_failed: boolean
+  /** AI 自动起名总开关（默认开）：关闭后前端完全不发大模型请求 */
+  ai_title_enabled: boolean
 }
 
 /** 提醒时间快捷时长列表（分钟，升序去重；未设置时服务器返回内置默认 [10, 30, 60]） */
@@ -279,14 +281,6 @@ export interface LoginResponse {
   encrypted_creds: string | null
 }
 
-export interface OssCheckResult {
-  ok: boolean
-  cors_configured: boolean | null
-  code: string | number | null
-  status: number | null
-  message: string | null
-  request_id: string | null
-}
 export interface AuditLog {
   id: number
   created_at: string
@@ -345,11 +339,6 @@ export const api = {
   syncReminders(tasks: { id: string; name: string; description: string; startTime: string | null; endTime: string | null; reminderTime: string | null; projectId: string; status: string; isReminded: boolean; subtaskId?: string; /** 重复提醒规则：服务器只存这一条规则，发完邮件后自行按周期推进 */ repeatRule?: { type: string; interval: number; weekdays?: number[]; monthDay?: number; yearMonth?: number; endAfter?: string; /** 已被单日完成/删除的重复日（YYYY-MM-DD），服务端推进时跳过，不再对已处理日发信 */ processedDates?: string[] } }[], projectIds: string[]) {
     return request<{ ok: true; count: number }>('PUT', '/api/reminders/sync', { tasks, projectIds })
   },
-  /** 后端直连 OSS 诊断（绕过浏览器 CORS），返回真实错误码（如 NoSuchBucket）。
-   *  AK/SK 仅用于本次诊断，后端不落库、不打印。 */
-  checkOss(body: { oss_ak: string; oss_sk: string; bucket: string; endpoint: string }) {
-    return request<OssCheckResult>('POST', '/api/credentials/oss-check', body)
-  },
   /** 按 行为/IP/安全标签/时间段/关键词 过滤操作日志；security：''=全部，'1'=仅安全，'0'=仅非安全 */
   getLogs(params: {
     action?: string
@@ -399,6 +388,7 @@ export const api = {
     key_view?: boolean
     diary_unlock_success?: boolean
     diary_unlock_failed?: boolean
+    ai_title_enabled?: boolean
   }) {
     return request<NotifyPrefs>('PUT', '/api/notify-prefs', body)
   },

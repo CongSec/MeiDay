@@ -162,6 +162,24 @@ export const useAuthStore = defineStore('auth', {
       useProjectsStore().resetAll()
       useTasksStore().resetAll()
     },
+    /** 只更新凭证里的部分字段（AI 起名的地址/模型/Key 用这个，不走 saveCredentials 的重载流程）：
+     *  - 用当前内存凭证合并 patch，加密后上传；smtp_plain 传 null 表示「本次不动邮件配置」；
+     *  - 不 flush / 不 reset / 不重载 OSS：AI 设置与「数据存在哪个桶」无关，没必要打断当前编辑；
+     *  - 尚未配置过任何凭证（creds 为空）时拒绝：否则会写出一份半截凭证，
+     *    导致下次解密后 OSS 字段全空、整个前端读不到数据。 */
+    async saveCredsPatch(patch: Partial<CredFields>): Promise<void> {
+      if (!this.userKey) throw new Error('会话密钥缺失，请重新登录')
+      if (!this.username) throw new Error('会话用户名缺失，请重新登录后再配置 OSS')
+      if (!this.creds) throw new Error('请先完成 OSS 配置并保存凭证，再设置 AI 起名')
+      const merged: CredFields = { ...this.creds, ...patch }
+      const encrypted = await encryptCreds(this.userKey, merged)
+      await api.updateCredentials({ encrypted_creds: encrypted, smtp_plain: null })
+      await this.fetchMe()
+      await saveCredsCache(this.username, encrypted, this.credsUpdatedAt)
+      this.creds = merged
+      this.hasCreds = true
+    },
+
 /** 修改密码（旧密码校验通过后）：
      *  1. 只发送 SHA-256 校验子（不发送明文密码）；
      *  2. 用新密码派生密钥重新加密 OSS 凭证，保证后续解密 / 离线提醒仍可用；
@@ -263,6 +281,9 @@ export const useAuthStore = defineStore('auth', {
       // 登出同样销毁隐私日记内存密钥/解密态与空闲锁（每个账号日记独立，换账号不得残留）
       const { useDiaryStore } = await import('./diary')
       useDiaryStore().lock()
+      // AI 起名：清空开关缓存与排队中的任务 id，避免把上个账号的任务带到下个账号
+      const { resetAiNamingState } = await import('@/utils/aiNaming')
+      resetAiNamingState()
       this.reset()
       useTasksStore().resetAll()
       useProjectsStore().resetAll()

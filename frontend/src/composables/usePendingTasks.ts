@@ -4,6 +4,7 @@ import { useProjectsStore } from '@/stores/projects'
 import { useTasksStore } from '@/stores/tasks'
 import type { Task } from '@/types'
 import { nowIso } from '@/utils/time'
+import { scheduleTitleNaming } from '@/utils/aiNaming'
 
 /**
  * 远程任务投递（下拉）：外部系统调用「消息通知回调」时带了 project（项目名），
@@ -51,13 +52,21 @@ function matchProjectIds(name: string): string[] {
   return projects.projects.filter((p) => p.name.trim() === target).map((p) => p.id)
 }
 
-/** 构造一条待写入的任务（字段与任务弹窗新建时保持一致，避免 normalizeTask 产出脏数据）。 */
+/** 构造一条待写入的任务（字段与任务弹窗新建时保持一致，避免 normalizeTask 产出脏数据）。
+ *
+ * 标题为空时（外部系统没传标题）：
+ *  - 先落占位名「【MeiDay 通知】」，保证任务照常出现、不影响认领速度；
+ *  - 同时打上 aiNamePending 标记，由 aiNaming 用回调正文在后台生成真名后静默替换
+ *    （生成失败就保持占位名，与改造前的行为一致）。
+ * 标题非空时原样使用，绝不覆盖。 */
 function buildTask(item: { title: string; content: string; start_time: string }, projectId: string): Task {
   const now = nowIso()
   const start = (item.start_time || '').trim() || now
+  const title = (item.title || '').trim()
+  const hasContent = (item.content || '').trim() !== ''
   return {
     id: crypto.randomUUID(),
-    name: (item.title || '').trim() || '【MeiDay 通知】',
+    name: title || '【MeiDay 通知】',
     description: item.content || '',
     startTime: start,
     // 远程任务不设截止时间：结束时间留空（空串表示未设置，与新建子任务一致）
@@ -70,6 +79,8 @@ function buildTask(item: { title: string; content: string; start_time: string },
     updatedAt: now,
     subtasks: [],
     attachments: [],
+    // 没传标题且有正文 → 值得让 AI 起个名；没标题也没正文 → 没素材，保持占位名
+    ...(title === '' && hasContent ? { aiNamePending: true } : {}),
   }
 }
 
@@ -101,6 +112,8 @@ async function drainOnce(): Promise<void> {
   const tasks = useTasksStore()
   const okIds: string[] = []
   const pendingFails: { id: string; reason: string }[] = []
+  /** 本次真正新建、且需要 AI 起名的任务 id（成功落盘后再排进起名队列） */
+  const createdForNaming: string[] = []
   for (const item of items.slice(0, MAX_PER_ROUND)) {
     const ids = matchProjectIds(item.project_name)
     if (!ids.length) {
@@ -121,7 +134,11 @@ async function drainOnce(): Promise<void> {
         if (!tasks.tasks[pid]) tasks.tasks[pid] = []
         // 幂等：同一任务 id 已存在（别的端已写入并同步过来）时跳过
         const exists = tasks.tasks[pid].some((t) => t.id === item.id)
-        if (!exists) tasks.bulkAdd([buildTask(item, pid)])
+        if (!exists) {
+          const created = buildTask(item, pid)
+          tasks.bulkAdd([created])
+          if (created.aiNamePending) createdForNaming.push(created.id)
+        }
         const saved = await tasks.saveProjectNow(pid)
         if (!saved) {
           allOk = false
@@ -154,6 +171,8 @@ async function drainOnce(): Promise<void> {
     }
   }
   unfinished = !clean
+  // 已落盘的、需要 AI 起名的任务：排进后台队列。放在回执之后，确保起名失败重试也不会影响认领
+  for (const id of createdForNaming) scheduleTitleNaming(id)
 }
 
 /** 处理一轮远程任务投递（幂等、可重复调用；已有在跑的一轮时直接复用）。 */

@@ -469,14 +469,20 @@ def _enqueue_task(
     method: str,
     path: str,
 ) -> bool:
-    """有项目名时投递一条远程任务（邮件之后执行）；投递异常不影响本次回调结果。"""
+    """有项目名时投递一条远程任务（邮件之后执行）；投递异常不影响本次回调结果。
+
+    注意：调用方没传 title 时这里【保留空串】，不再预填「【MeiDay 通知】」占位名。
+    原因：占位名会让客户端无法区分「外部系统没填标题」与「外部系统正好就传了这几个字」，
+    而前者需要由客户端用正文自动生成任务名（AI 起名，见前端 utils/aiNaming.ts）。
+    邮件主题的占位名不受影响（发信链路自己会兜底）。
+    """
     if not project:
         return False
     try:
         pending_svc.enqueue(
             username,
             project_name=project,
-            title=(title or "").strip() or "【MeiDay 通知】",
+            title=(title or "").strip(),
             content=content or "",
         )
         return True

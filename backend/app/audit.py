@@ -37,7 +37,6 @@ ACTION_LABELS = {
     ("POST", "/api/logout"): "登出",
     ("GET", "/api/me"): "获取用户信息",
     ("PUT", "/api/credentials"): "更新邮箱/存储凭证",
-    ("POST", "/api/credentials/oss-check"): "测试 OSS 连接",
     ("PUT", "/api/reminders/sync"): "同步提醒清单",
     ("GET", "/api/logs"): "查看操作日志",
     ("GET", "/api/notify-prefs"): "查询通知设置",

@@ -50,7 +50,9 @@ CREATE TABLE IF NOT EXISTS notify_prefs (
     key_view INTEGER NOT NULL DEFAULT 1,
     -- 隐私日记通知：进入成功/失败默认开启，可进入日记后在日记设置里开关（仅前端隐藏入口）
     diary_unlock_success INTEGER NOT NULL DEFAULT 1,
-    diary_unlock_failed INTEGER NOT NULL DEFAULT 1
+    diary_unlock_failed INTEGER NOT NULL DEFAULT 1,
+    -- AI 自动起名总开关：默认开启；关闭后前端不再发起任何大模型请求
+    ai_title_enabled INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS reminders (
@@ -324,6 +326,19 @@ def _migrate_notify_prefs_diary(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE notify_prefs ADD COLUMN diary_unlock_failed INTEGER NOT NULL DEFAULT 1")
 
 
+def _migrate_notify_prefs_ai(conn: sqlite3.Connection) -> None:
+    """旧库 notify_prefs 表没有「AI 自动起名」开关列，启动时补齐（默认开启）。
+
+    只加列、不改任何已有用户的取值：默认值由建表默认值决定，启动一律不介入，
+    避免像历史上那样每次重启都把用户自己关掉的开关重新打开。
+    """
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(notify_prefs)").fetchall()]
+    if "ai_title_enabled" not in cols:
+        conn.execute(
+            "ALTER TABLE notify_prefs ADD COLUMN ai_title_enabled INTEGER NOT NULL DEFAULT 1"
+        )
+
+
 def _clear_legacy_callback_id(conn: sqlite3.Connection) -> None:
     """一次性清空旧版「单回调 ID」列（smtp_creds.callback_id）。
 
@@ -402,6 +417,7 @@ def init_db() -> None:
         _migrate_audit_logs_v2(conn)
         _migrate_users_v2(conn)
         _migrate_notify_prefs_diary(conn)
+        _migrate_notify_prefs_ai(conn)
         _clear_legacy_callback_id(conn)
         _migrate_pending_tasks(conn)
         _migrate_users_last_seen(conn)

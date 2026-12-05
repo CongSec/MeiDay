@@ -17,6 +17,8 @@ import { currentOrNextOccurrence, firstOccurrenceDate, isNewStyleRepeat, isRepea
 import { REPEAT_TYPES } from '@/types'
 import type { AttachmentMeta, RepeatRule, RepeatType, Subtask, Task } from '@/types'
 import AppIcon from '@/components/AppIcon.vue'
+import { isAiConfigured } from '@/utils/aiTitle'
+import { getAiEnabledCache, scheduleTitleNaming } from '@/utils/aiNaming'
 
 const props = defineProps<{
   open: boolean
@@ -803,6 +805,17 @@ async function submit() {
   task.repeatProcessed = props.task?.repeatProcessed
   task.repeatOccurrence = props.task?.repeatOccurrence
   task.repeatDoneDay = props.task?.repeatDoneDay
+  // AI 自动起名标记：只在【新建任务】且名字为空、并且确实有素材（描述文字或图片附件）时打上；
+  // 编辑旧任务、时间胶囊编辑、未来任务模板编辑一律不参与（用户清空名字属于他的明确意愿，AI 不插手）。
+  const aiNameNeeded =
+    !props.task &&
+    !props.capsuleEdit &&
+    !props.templateMasterId &&
+    !task.name &&
+    (description.value.trim() !== '' || attachments.value.some((a) => (a.type || '').startsWith('image/'))) &&
+    isAiConfigured(auth.creds) &&
+    getAiEnabledCache() !== false
+  if (aiNameNeeded) task.aiNamePending = true
   // 点保存立即关闭弹窗；提示由回显后的 toast 负责（成功才提示，失败回滚并弹错误提示）
   saving.value = true
   emit('update:open', false)
@@ -838,6 +851,9 @@ async function submit() {
     if (remainingUploads > 0) ui.toast(`附件后台继续上传中（剩余 ${remainingUploads} 个）`)
     savedFlag.value = true
     emit('saved', task)
+    // 名字空着且已打标记：弹窗已经关了，这里把「去大模型要个名字」排进后台队列，
+    // 拿到后静默写回（失败自动重试，完全不打扰当前操作）
+    if (aiNameNeeded) scheduleTitleNaming(task.id)
   } finally {
     saving.value = false
   }

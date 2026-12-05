@@ -80,6 +80,10 @@ export interface Task {
    *  取消完成时据此精确清除 repeatProcessed 标记（否则标记清不掉，该日永久回不来）。
    *  注意：它只记录出现日，updatedAt 恒为真实完成时刻，两者不可复用。 */
   repeatDoneDay?: string
+  /** AI 自动起名待办标记：新建时名字为空 → 置 true，AI 起名成功后置 false。
+   *  为 true 的任务在下次打开页面时会被「补名扫描」重新捡起（限 24 小时内、单轮最多 5 条），
+   *  用户自己填了名字则立即清除该标记，保证 AI 永远不覆盖人工输入。 */
+  aiNamePending?: boolean
 }
 
 /** 未分类分组的项目 id：仅回收站「无分类」分组使用（today_trash.json / today_repeats.json / today_order.json）。
@@ -191,6 +195,13 @@ export interface CredFields {
   smtpUser: string
   smtpPass: string
   notifyEmail: string
+  /** AI 自动起名：大模型服务地址（OpenAI 兼容，如 https://dashscope.aliyuncs.com/compatible-mode/v1）
+   *  可留空 → 使用内置默认地址。与 OSS/SMTP 凭证一样在浏览器本地加密后上传，服务端只见密文。 */
+  aiBaseUrl?: string
+  /** AI 自动起名：模型名（如 qwen-vl-max；首图为纯图片任务时该模型必须支持图片输入） */
+  aiModel?: string
+  /** AI 自动起名：API Key（浏览器直接调用大模型用，服务端拿不到明文） */
+  aiKey?: string
 }
 
 /** 重复任务的“后备模板”：完成后不立刻生成下一次，而是先把下一次出现存成模板，

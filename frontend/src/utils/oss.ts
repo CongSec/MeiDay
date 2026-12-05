@@ -19,6 +19,9 @@ import { getOssUserAgent } from '@/capacitor/deviceId'
  *  - endpoint 是 IP / localhost / 内网域名（.local/.internal），或 bucket 名含点号时
  *    回退 Path-Style（覆盖 MinIO 自建等无通配符 DNS 的场景）。
  */
+/** 创建客户端 / 探测连通性所需的最小凭证集合（只用到这 4 个字段） */
+export type OssCreds = Pick<CredFields, 'ossAk' | 'ossSk' | 'bucket' | 'endpoint'>
+
 export interface OssClient {
   get(
     key: string,
@@ -386,7 +389,7 @@ function resolveBase(endpoint: string, bucket: string): string {
 }
 
 /** 创建 S3 兼容对象存储客户端（异步：内部用轻量 aws4fetch 做 SigV4 签名） */
-export async function createOssClient(creds: CredFields): Promise<OssClient> {
+export async function createOssClient(creds: OssCreds): Promise<OssClient> {
   const endpoint = normalizeEndpoint(creds.endpoint)
   const region = guessRegion(endpoint)
   const aws = new AwsClient({
@@ -572,6 +575,43 @@ export function describeOssError(e: unknown): string {
   }
   if (detail) return `OSS 请求失败（${detail}）`
   return 'OSS 请求失败，请检查网络或 OSS 配置'
+}
+
+/** 客户端侧 OSS 连通性/凭证探测结果（全程不经过服务端） */
+export interface OssProbeResult {
+  ok: boolean
+  /** OSS 返回的 S3 错误码（如 NoSuchBucket / SignatureDoesNotMatch）；网络层失败时为 null */
+  code: string | null
+  status: number | null
+  message: string | null
+  requestId: string | null
+  /** 是否属于网络层失败（跨域被拦 / DNS / 超时等），用于给出更贴切的提示 */
+  network: boolean
+}
+
+/**
+ * 测试 OSS 配置：在客户端本地发一个最小的带签名请求（列出 1 个对象），
+ * 真实校验「endpoint 可达 + Bucket 存在 + AK/SK 签名有效」。
+ *
+ * 服务端不参与、也拿不到 AK/SK；浏览器端受同源策略限制，Bucket 未配置 CORS 时
+ * 读不到响应体，只能归为网络层失败，由用户按提示自行配置跨域。
+ */
+export async function probeOss(creds: OssCreds): Promise<OssProbeResult> {
+  try {
+    const client = await createOssClient(creds)
+    await client.list({ 'max-keys': 1 })
+    return { ok: true, code: null, status: null, message: null, requestId: null, network: false }
+  } catch (e) {
+    const err = (e ?? {}) as OssErrorLike
+    return {
+      ok: false,
+      code: err.code != null && String(err.code) !== '' ? String(err.code) : null,
+      status: typeof err.status === 'number' ? err.status : null,
+      message: err.message != null && String(err.message) !== '' ? String(err.message) : null,
+      requestId: err.requestId != null && String(err.requestId) !== '' ? String(err.requestId) : null,
+      network: isOssNetworkError(e),
+    }
+  }
 }
 
 export const paths = {

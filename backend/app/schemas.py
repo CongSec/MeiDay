@@ -146,65 +146,7 @@ class SmtpPlain(BaseModel):
         return _strip(v)
 
 
-class OssCheckRequest(BaseModel):
-    """后端直连 OSS 诊断参数（仅用于本次诊断，不落库、不打印）：
 
-    AK/SK 由前端在加载失败时临时提交，后端只在内存中使用 S3 兼容探活。
-    审计中间件只记录请求路径与状态码，不记录请求体。
-    """
-    oss_ak: str
-    oss_sk: str
-    bucket: str
-    endpoint: str
-
-    @field_validator("oss_ak", "oss_sk", "bucket", "endpoint", mode="before")
-    @classmethod
-    def _nonempty(cls, v):
-        v = _strip(v)
-        if not v:
-            raise ValueError("OSS 诊断参数不能为空")
-        return v
-
-    @field_validator("bucket", mode="after")
-    @classmethod
-    def _bucket_len(cls, v):
-        if len(v) > 63:
-            raise ValueError("bucket 名称不能超过 63 字符")
-        return v
-
-    @field_validator("endpoint", mode="before")
-    @classmethod
-    def _endpoint(cls, v):
-        """校验 OSS S3 兼容 endpoint（V-002）：只允许 HTTPS + 公网域名。
-
-        兼容腾讯云 COS / 华为云 OBS / 七牛 Kodo / 阿里云 OSS S3 / MinIO / R2
-        等厂商的 S3 兼容地址，但拒绝 http 明文、IP 字形、端口、路径与内网域名，
-        杜绝后端向任意 host:port 发起出站连接（SSRF 面 / 内网探测）。
-        路由层还会做 DNS 公网解析兜底。
-        """
-        v = _strip(v)
-        if not v:
-            raise ValueError("OSS endpoint 不能为空")
-        lower = v.lower()
-        if "http://" in lower:
-            raise ValueError("OSS endpoint 仅允许 HTTPS")
-        host = lower.replace("https://", "").split("/", 1)[0]
-        if not host:
-            raise ValueError("OSS endpoint 格式无效")
-        if ":" in host:
-            raise ValueError("OSS endpoint 不能包含端口")
-        try:
-            import ipaddress
-            ipaddress.ip_address(host)  # 命中即 IP 字形（IPv4/IPv6），拒绝
-        except ValueError:
-            pass
-        else:
-            raise ValueError("OSS endpoint 不能是 IP 地址")
-        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*", host):
-            raise ValueError("OSS endpoint 格式无效（仅允许域名）")
-        if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
-            raise ValueError("OSS endpoint 不能是内网/本地地址")
-        return v
 
 class CredentialsRequest(BaseModel):
     encrypted_creds: str
@@ -398,29 +340,34 @@ class LogRetentionRequest(BaseModel):
         return v
 
 class NotifyPrefs(BaseModel):
-    """安全邮件通知开关（登录成功 / 登录失败 / 隐私日记解锁）。
+    """安全邮件通知开关（登录成功 / 登录失败 / 隐私日记解锁）+ AI 自动起名开关。
 
     - 登录成功、登录失败默认开启；
     - 查看密钥通知不可关闭（恒 True）；
     - 隐私日记「进入成功 / 进入失败」默认开启，可进入日记后在日记设置里开关；
-    - 日记改密/导出/导入/删除通知为安全保护，不可关闭（后端恒开启、不设开关）。
+    - 日记改密/导出/导入/删除通知为安全保护，不可关闭（后端恒开启、不设开关）；
+    - AI 自动起名默认开启（ai_title_enabled）：关闭后前端不再发起任何大模型请求，
+      该开关只影响客户端行为，服务端不参与起名，也拿不到任务名/描述明文。
     """
     login_success: bool = True
     login_failed: bool = True
     key_view: bool = True
     diary_unlock_success: bool = True
     diary_unlock_failed: bool = True
+    ai_title_enabled: bool = True
 
 
 class NotifyPrefsRequest(BaseModel):
     """更新安全邮件通知开关：只更新提交的字段，未提交字段保持不变。
 
     key_view 及日记改密/导出/导入/删除通知不可关闭，后端恒强制开启。
+    ai_title_enabled 为 AI 自动起名总开关，可自由开关。
     """
     login_success: Optional[bool] = None
     login_failed: Optional[bool] = None
     diary_unlock_success: Optional[bool] = None
     diary_unlock_failed: Optional[bool] = None
+    ai_title_enabled: Optional[bool] = None
 
 
 # ---------- 提醒时间快捷时长（按账号存于 settings 表，多端同步） ----------

@@ -10,9 +10,13 @@ import { useStatsStore } from '@/stores/stats'
 import { api } from '@/api/client'
 import type { NotifyPrefs, CallbackId, CallbackInfo } from '@/api/client'
 import { logAudit, safeDetail } from '@/utils/audit'
-import { hintFromDiag } from '@/utils/ossDiag'
+import { hintFromProbe } from '@/utils/ossDiag'
+import { probeOss } from '@/utils/oss'
 import { getRawApiBase } from '@/utils/serverConfig'
 import type { CredFields } from '@/types'
+import { testAiConnection } from '@/utils/aiTitle'
+import { buildAiTestLogDetail } from '@/utils/aiLog'
+import { setAiEnabledCache } from '@/utils/aiNaming'
 
 const auth = useAuthStore()
 const ui = useUiStore()
@@ -33,12 +37,14 @@ const statsCompleted = computed(() => statsStore.completedCount)
 const statsReady = computed(() => statsStore.loaded && !!statsStore.stats)
 
 /** 安全邮件通知开关（登录成功 / 登录失败）。登录成功默认开启，其余默认开启；查看密钥通知恒开启不可关闭 */
-const notifyPrefs = ref<NotifyPrefs>({ login_success: true, login_failed: true, key_view: true, diary_unlock_success: true, diary_unlock_failed: true })
+const notifyPrefs = ref<NotifyPrefs>({ login_success: true, login_failed: true, key_view: true, diary_unlock_success: true, diary_unlock_failed: true, ai_title_enabled: true })
 const notifySaving = ref(false)
 
 async function loadNotifyPrefs() {
   try {
     notifyPrefs.value = await api.getNotifyPrefs()
+    // 顺带刷新 AI 起名的本地开关缓存：设置页是用户改开关的地方，读到的就是权威值
+    setAiEnabledCache(notifyPrefs.value.ai_title_enabled)
   } catch {
     // 加载失败不阻塞设置页，保持默认（登录成功关闭，其余开启）
   }
@@ -58,8 +64,82 @@ async function setNotifyPref(key: 'login_success' | 'login_failed', val: boolean
   }
 }
 
-/** 消息通知回调：一个账号可绑定多个自定义 ID（备注只在添加时填写、之后不可修改），列表为空即未开启 */
-const callbackIds = ref<CallbackId[]>([])
+/** ---- AI 自动起名 ----
+ * 总开关存服务端（四端同步、默认开启）；地址/模型/Key 属于凭证，跟 OSS/SMTP 一起在浏览器本地
+ * 加密后上传（服务端只见密文）。改了这里不影响「数据存在哪个桶」，所以只走轻量的部分更新，
+ * 不会像保存 OSS 凭证那样把任务整体重载一遍。 */
+const aiBusy = ref(false)
+const aiTesting = ref(false)
+const aiTestMsg = ref<{ ok: boolean; text: string } | null>(null)
+
+async function setAiEnabled(val: boolean) {
+  notifySaving.value = true
+  try {
+    notifyPrefs.value = await api.setNotifyPrefs({ ai_title_enabled: val })
+    // 立刻让本地缓存同步，否则已排队的起名任务还可能再发一次请求
+    setAiEnabledCache(val)
+    ui.toast(val ? 'AI 自动起名已开启' : 'AI 自动起名已关闭')
+    logAudit('修改设置', safeDetail('更新 AI 自动起名开关：' + (val ? '开启' : '关闭')))
+  } catch (e) {
+    ui.toast((e as Error).message || '保存失败', 'error')
+    try { notifyPrefs.value = await api.getNotifyPrefs() } catch { /* 回滚失败忽略 */ }
+  } finally {
+    notifySaving.value = false
+  }
+}
+
+/** 保存 AI 三项：只更新凭证里的这三个字段，不动 OSS/SMTP，也不重载数据 */
+async function saveAiSettings() {
+  aiTestMsg.value = null
+  aiBusy.value = true
+  try {
+    await auth.saveCredsPatch({
+      aiBaseUrl: form.aiBaseUrl.trim(),
+      aiModel: form.aiModel.trim(),
+      aiKey: form.aiKey.trim(),
+    })
+    ui.toast('AI 设置已加密保存')
+    logAudit('修改设置', safeDetail('更新 AI 起名设置（地址/模型/Key 至少一项变化）'))
+  } catch (e) {
+    ui.toast((e as Error).message || '保存失败', 'error')
+  } finally {
+    aiBusy.value = false
+  }
+}
+
+/** 测试连接：用当前输入框里的地址/模型/Key 直接发一个极小的请求，验证能否连上、Key 是否有效。
+ *  结果写一条「AI 测试连接」日志（含 token 用量与耗时），方便和操作日志里其它 AI 记录对账。 */
+async function testAi() {
+  aiTestMsg.value = null
+  aiTesting.value = true
+  try {
+    const creds: CredFields = {
+      ...(auth.creds ?? { ossAk: '', ossSk: '', bucket: '', endpoint: '', smtpUser: '', smtpPass: '', notifyEmail: '' }),
+      aiBaseUrl: form.aiBaseUrl.trim(),
+      aiModel: form.aiModel.trim(),
+      aiKey: form.aiKey.trim(),
+    }
+    const r = await testAiConnection(creds)
+    aiTestMsg.value = { ok: r.ok, text: r.detail }
+    logAudit(
+      'AI 测试连接',
+      safeDetail(
+        buildAiTestLogDetail({
+          model: (creds.aiModel ?? '').trim() || '内置默认',
+          elapsedMs: r.elapsedMs,
+          usage: r.usage,
+          ok: r.ok,
+          reason: r.detail,
+        }),
+        480,
+      ),
+    )
+  } finally {
+    aiTesting.value = false
+  }
+}
+
+/** 消息通知回调：一个账号可绑定多个自定义 ID（备注只在添加时填写、之后不可修改），列表为空即未开启 */const callbackIds = ref<CallbackId[]>([])
 const callbackBusy = ref(false)
 /** 待添加的 ID 与备注 */
 const newCallbackId = ref('')
@@ -179,6 +259,10 @@ const form = reactive<Record<keyof CredFields, string>>({
   smtpUser: '',
   smtpPass: '',
   notifyEmail: '',
+  // AI 自动起名（可留空：地址/模型留空时回落到内置默认，Key 留空则等于不启用 AI 起名）
+  aiBaseUrl: '',
+  aiModel: '',
+  aiKey: '',
 })
 
 function fillFromCreds() {
@@ -271,8 +355,10 @@ async function changePassword() {
   }
 }
 
-/** OSS 配置测试：用表单当前填写的 AK/SK/Bucket/Endpoint 调用后端直连诊断（绕过 CORS），
- *  返回真实错误码（如 NoSuchBucket / SignatureDoesNotMatch）。AK/SK 仅用于本次诊断，不落库、不打印。 */
+/** OSS 配置测试：用表单当前填写的 AK/SK/Bucket/Endpoint，在客户端本地发一个带签名的极小请求
+ *  （列出 1 个对象），真实校验「地址可达 + Bucket 存在 + 凭证有效」，失败时把 OSS 的真实错误码
+ *  （如 NoSuchBucket / SignatureDoesNotMatch）展示出来。
+ *  请求只由客户端发出（浏览器直连 / App 走原生 HTTP），服务端全程不参与，也拿不到 AK/SK。 */
 const ossTesting = ref(false)
 const ossTestMsg = ref<{ ok: boolean; text: string } | null>(null)
 
@@ -281,44 +367,27 @@ async function testOss() {
   const ak = form.ossAk.trim()
   const sk = form.ossSk.trim()
   const bucket = form.bucket.trim()
-  let endpoint = form.endpoint.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+  const endpoint = form.endpoint.trim()
   if (!ak || !sk || !bucket || !endpoint) {
     ossTestMsg.value = { ok: false, text: '请先填写 OSS AccessKey、SecretKey、Bucket 与 Endpoint' }
     return
   }
-  if (!/^[a-zA-Z0-9.-]+(?::\d{1,5})?(?:\/[^\s]*)?$/.test(endpoint)) {
+  // 只做格式自检：补全协议后能解析成 URL 即可（http、带端口、IP、localhost 都允许，自建 MinIO 也能测）
+  try {
+    new URL(/^https?:\/\//i.test(endpoint) ? endpoint : `https://${endpoint}`)
+  } catch {
     ossTestMsg.value = { ok: false, text: 'OSS Endpoint 格式不正确，请输入存储服务地址，如 cos.ap-shanghai.myqcloud.com' }
-    return
-  }
-  endpoint = form.endpoint.trim()
-  // 后端 oss-check 出于 SSRF 防护只对“HTTPS + 公网域名（无端口、非 IP/内网）”执行在线探测；
-  // 自建 MinIO / 内网 / http 明文等场景无法在线测试，先给出说明，避免返回晦涩的 422 校验错误。
-  const raw = endpoint
-  const scheme = raw.toLowerCase().match(/^https?:\/\//)?.[0] ?? ''
-  const hostRaw = raw.slice(scheme.length).split('/')[0]
-  const host = hostRaw.replace(/^\[|\]$/g, '')
-  const hasHttp = scheme.startsWith('http:')
-  const hasPort = /:\d{1,5}$/.test(hostRaw)
-  const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || /^[0-9a-fA-F:]+$/.test(host)
-  const isLocal = host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')
-  if (hasHttp || hasPort || isIp || isLocal) {
-    const why = hasHttp ? '当前为 http 明文地址' : hasPort ? '当前地址带端口' : isIp ? '当前为 IP 地址' : '当前为内网/本机地址'
-    ossTestMsg.value = {
-      ok: false,
-      text: `${why}，后端出于安全限制（防 SSRF）只对 HTTPS 公网域名执行在线探测，无法在线测试。请确认保存后实际读写是否正常。`,
-    }
     return
   }
   ossTesting.value = true
   logAudit('测试OSS配置', safeDetail('点击测试 OSS 配置连接'))
   try {
-    const diag = await api.checkOss({ oss_ak: ak, oss_sk: sk, bucket, endpoint })
-    const ok = !!diag.ok
+    const probe = await probeOss({ ossAk: ak, ossSk: sk, bucket, endpoint })
     ossTestMsg.value = {
-      ok,
-      text: ok ? 'OSS 连接正常，配置可用 ✅' : hintFromDiag(diag),
+      ok: probe.ok,
+      text: probe.ok ? 'OSS 连接正常，配置可用 ✅' : hintFromProbe(probe),
     }
-    ui.toast(ok ? 'OSS 配置测试通过' : 'OSS 配置测试失败', ok ? undefined : 'error')
+    ui.toast(probe.ok ? 'OSS 配置测试通过' : 'OSS 配置测试失败', probe.ok ? undefined : 'error')
   } catch (e) {
     ossTestMsg.value = { ok: false, text: (e as Error).message || '测试失败，请稍后再试' }
     ui.toast('OSS 配置测试失败', 'error')
@@ -356,6 +425,10 @@ async function save() {
       smtpUser: form.smtpUser.trim(),
       smtpPass: form.smtpPass.trim(),
       notifyEmail: form.notifyEmail.trim(),
+      // AI 起名三项必须一并带上：凭证是整体加密重写的，漏掉就等于清空
+      aiBaseUrl: form.aiBaseUrl.trim(),
+      aiModel: form.aiModel.trim(),
+      aiKey: form.aiKey.trim(),
     })
     ui.toast('凭证已加密保存')
     const changed = FIELDS.filter((f) => form[f.key].trim() !== (oldCreds?.[f.key] ?? '')).map((f) => f.label)
@@ -532,6 +605,106 @@ async function save() {
         >
           {{ busy ? '加密保存中…' : '加密保存' }}
         </button>
+      </div>
+    </div>
+
+    <div class="mt-4 bg-white rounded-xl shadow-sm border border-slate-100 p-4">
+      <div class="flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2 text-sm font-semibold text-slate-800">
+          <AppIcon name="sparkle" :size="16" class="text-brand" />
+          AI 自动起名
+        </div>
+        <button
+          type="button"
+          role="switch"
+          :aria-checked="notifyPrefs.ai_title_enabled"
+          :disabled="notifySaving"
+          class="relative w-11 h-6 rounded-full transition-colors shrink-0 disabled:opacity-50"
+          :class="notifyPrefs.ai_title_enabled ? 'bg-brand' : 'bg-slate-300'"
+          @click="setAiEnabled(!notifyPrefs.ai_title_enabled)"
+        >
+          <span
+            class="absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform"
+            :class="notifyPrefs.ai_title_enabled ? 'translate-x-5' : ''"
+          />
+        </button>
+      </div>
+      <div class="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+        新建任务不填名字时，自动用描述或图片生成一个短任务名
+      </div>
+
+      <div class="mt-3 space-y-3">
+        <div>
+          <label class="text-xs text-slate-500 block mb-1">
+            AI 服务地址
+          </label>
+          <input
+            type="text"
+            v-model="form.aiBaseUrl"
+            name="settings_ai_base_url"
+            autocomplete="off"
+            placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+            class="w-full border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
+          />
+        </div>
+        <div>
+          <label class="text-xs text-slate-500 block mb-1">
+            模型名
+          </label>
+          <input
+            type="text"
+            v-model="form.aiModel"
+            name="settings_ai_model"
+            autocomplete="off"
+            placeholder="qwen-vl-max"
+            class="w-full border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
+          />
+        </div>
+        <div>
+          <label class="text-xs text-slate-500 block mb-1">
+            API Key
+            <span class="text-slate-300">（加密上传，仅在你自己的浏览器里进行解密）</span>
+          </label>
+          <div class="flex gap-2">
+            <input
+              :type="visible.aiKey ? 'text' : 'password'"
+              v-model="form.aiKey"
+              name="settings_ai_key"
+              autocomplete="off"
+              placeholder="sk-..."
+              class="flex-1 border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
+            />
+            <button
+              type="button"
+              class="px-3 py-2 rounded-lg text-xs text-slate-500 border hover:bg-slate-50 shrink-0"
+              @click="toggle('aiKey')"
+            >
+              {{ visible.aiKey ? '隐藏' : '显示' }}
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-col sm:flex-row gap-2">
+          <button
+            type="button"
+            class="flex-1 py-2.5 rounded-lg text-sm font-medium border border-brand text-brand hover:bg-brand/5 disabled:opacity-60"
+            :disabled="aiTesting || aiBusy"
+            @click="testAi"
+          >
+            {{ aiTesting ? '测试中…' : '测试连接' }}
+          </button>
+          <button
+            type="button"
+            class="flex-1 py-2.5 rounded-lg bg-brand text-white text-sm font-medium hover:bg-brand-dark disabled:opacity-60"
+            :disabled="aiBusy || aiTesting"
+            @click="saveAiSettings"
+          >
+            {{ aiBusy ? '保存中…' : '保存 AI 设置' }}
+          </button>
+        </div>
+        <div v-if="aiTestMsg" class="text-xs whitespace-pre-wrap" :class="aiTestMsg.ok ? 'text-green-600' : 'text-red-500'">
+          {{ aiTestMsg.text }}
+        </div>
       </div>
     </div>
 
