@@ -46,10 +46,27 @@ async function goToday() {
   await syncNowSilent()
 }
 
+/** 退出中（防重复点击 + 给用户一个「正在退出」的反馈） */
+const loggingOut = ref(false)
+
+/** 退出：auth.logout() 内部对网络收尾设了 3 秒硬上限，超时就本地退出并返回 false。
+ *  无论收尾是否按时完成、是否出错，都必须回到登录页——否则按钮看起来就是「点了没反应」
+ *  （历史上 token 没清掉时 push('/login') 还会被路由守卫重定向回 /today）。 */
 async function onLogout() {
-  await auth.logout()
-  ui.closeDrawer()
-  router.push('/login')
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    const graceful = await auth.logout()
+    if (!graceful) {
+      ui.toast('服务器无响应，已在本地退出；未同步的改动会在下次登录后自动补传', 'ok')
+    }
+  } catch {
+    /* auth.logout 理论上不抛；即使抛了也不允许卡住退出，下面照常跳登录页 */
+  } finally {
+    loggingOut.value = false
+    ui.closeDrawer()
+    if (route.path !== '/login') await router.push('/login')
+  }
 }
 
 /** 隐私日记模式入口：未配置 OSS 凭证时提示并停留；否则置进入意图后进入独立路由。
@@ -195,7 +212,11 @@ function onActiveDragEnd() {
       </router-link>
       <div class="flex items-center justify-between px-3 py-2 text-xs text-slate-400">
         <span class="truncate">{{ auth.username }}</span>
-        <button class="hover:text-red-500 flex items-center gap-1" @click="onLogout"><AppIcon name="logout" :size="13" /> 退出</button>
+        <button
+          class="hover:text-red-500 flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
+          :disabled="loggingOut"
+          @click="onLogout"
+        ><AppIcon name="logout" :size="13" /> {{ loggingOut ? '退出中…' : '退出' }}</button>
       </div>
     </div>
   </div>

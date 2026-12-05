@@ -4,7 +4,7 @@ import { useAuthStore } from './auth'
 import { useUiStore } from './ui'
 import { useTasksStore } from './tasks'
 import { useStatsStore } from './stats'
-import { createOssClient, describeOssError, paths } from '@/utils/oss'
+import { createOssClient, describeOssError, isOssWritesFencedError, paths } from '@/utils/oss'
 import { applyDeletedProjectTombstones, compareAndSwapPut, lastModifiedOf, lmKeyOf, mergeProfile, versionToken } from '@/utils/sync'
 import { canonicalJson } from '@/utils/task'
 import { isProjectTaskActiveToday } from '@/utils/todayFilter'
@@ -214,6 +214,8 @@ export const useProjectsStore = defineStore('projects', {
       useUiStore().toast('保存项目列表失败：检测到其他设备持续修改，请稍后重试', 'error')
       return false
       } catch (e) {
+        // 登出闸门拦下的写入属于预期（用户已退出），静默放弃、不弹提示
+        if (isOssWritesFencedError(e)) return false
         console.error('保存项目列表到 OSS 失败', e)
         useUiStore().toast(`保存项目列表失败：${describeOssError(e)}`, 'error')
         return false

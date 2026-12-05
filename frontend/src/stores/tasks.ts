@@ -4,7 +4,7 @@ import { useAuthStore } from './auth'
 import { useProjectsStore } from './projects'
 import { useUiStore } from './ui'
 import { useStatsStore } from './stats'
-import { createOssClient, describeOssError, paths } from '@/utils/oss'
+import { createOssClient, describeOssError, isOssWritesFencedError, paths } from '@/utils/oss'
 import { applyDeletedTombstones, compareAndSwapPut, dedupTasksById, filterTasksForProject, lastModifiedOf, lmKeyOf, mergeDeletedTombstones, mergeTasks, versionToken } from '@/utils/sync'
 import { enrichOssError } from '@/utils/ossDiag'
 import { idbClearTrashUserCache, idbGet, idbListKeys, idbPut, idbDel } from '@/utils/idb'
@@ -2191,6 +2191,8 @@ export const useTasksStore = defineStore('tasks', {
       useUiStore().toast('保存失败：检测到其他设备持续修改，请稍后重试', 'error')
       return false
       } catch (e) {
+        // 登出闸门拦下的写入属于预期（用户已退出），静默放弃、不弹提示
+        if (isOssWritesFencedError(e)) return false
         console.error('保存任务到 OSS 失败', e)
         useUiStore().toast(`保存失败：${describeOssError(e)}`, 'error')
         return false
@@ -2352,6 +2354,8 @@ export const useTasksStore = defineStore('tasks', {
       this.clearDirtyPid(projectId)
       return true
       } catch (e) {
+        // 登出闸门拦下的写入属于预期（用户已退出），静默放弃、不弹提示
+        if (isOssWritesFencedError(e)) return false
         console.error('保存时间胶囊到 OSS 失败', e)
         useUiStore().toast(`保存时间胶囊失败：${describeOssError(e)}`, 'error')
         return false
@@ -3142,6 +3146,8 @@ export const useTasksStore = defineStore('tasks', {
         useUiStore().toast('保存重复任务失败：检测到其他设备持续修改，请稍后重试', 'error')
         return false
       } catch (e) {
+        // 登出闸门拦下的写入属于预期（用户已退出），静默放弃、不弹提示
+        if (isOssWritesFencedError(e)) return false
         console.error('保存重复任务到 OSS 失败', e)
         useUiStore().toast(`保存重复任务失败：${describeOssError(e)}`, 'error')
         return false
@@ -4398,6 +4404,8 @@ export const useTasksStore = defineStore('tasks', {
         } catch {
           /* 缓存写入失败不阻断错误提示 */
         }
+        // 登出闸门拦下的写入属于预期（用户已退出），静默放弃、不弹提示
+        if (isOssWritesFencedError(e)) return false
         console.error('保存今日任务顺序到 OSS 失败', e)
         useUiStore().toast(`保存今日顺序失败（稍后自动重试）：${describeOssError(e)}`, 'error')
         return false

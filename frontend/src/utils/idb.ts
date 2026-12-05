@@ -96,30 +96,40 @@ function idbDeletePrefix(store: IDBObjectStore, prefix: string): void {
  * 用于登出、会话失效（401）等场景，避免旧缓存残留，防止下次登录把过期数据当作
  * 权威数据展示或再次同步回服务端造成冲突。
  */
-export async function idbClearUserCache(username: string): Promise<void> {
+export async function idbClearUserCache(
+  username: string,
+  options: { keepCachedData?: boolean } = {},
+): Promise<void> {
   if (!username) return
   const db = await openDb()
+  const { keepCachedData = false } = options
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(['tasks', 'trash', 'profile', 'kv', 'repeats'], 'readwrite')
     const prefix = `${username}:`
-    idbDeletePrefix(tx.objectStore('tasks'), `tasks:${prefix}`)
-    idbDeletePrefix(tx.objectStore('trash'), `trash:${prefix}`)
-    idbDeletePrefix(tx.objectStore('repeats'), `repeats:${prefix}`)
-    idbDeletePrefix(tx.objectStore('kv'), `etag:${prefix}`)
-    // Last-Modified 条件请求缓存（读路径 If-Modified-Since 用），与 etag 一一对应，登出一并清除
-    idbDeletePrefix(tx.objectStore('kv'), `lm:${prefix}`)
-    // 墓碑日志缓存：分片 key 为 tombshard:{username}:{projectId}:{YYYY-MM}，
-    // 永久删除长库 key 为 tombpurged:{username}:{projectId}（登出一并清除，避免跨账号残留）
-    idbDeletePrefix(tx.objectStore('kv'), `tombstones:${username}:`)
-    idbDeletePrefix(tx.objectStore('kv'), `tombshard:${username}:`)
-    idbDeletePrefix(tx.objectStore('kv'), `tombpurged:${username}:`)
-    // profile 直接用用户名作 key
-    tx.objectStore('profile').delete(username)
-    // 统计缓存：key 为 `stats:{username}`
-    idbDeletePrefix(tx.objectStore('kv'), `stats:${username}`)
-    // 同步游标：登出即清除，下次登录以全量同步为准（本地数据缓存已清空，增量会漏未变化项目）
-    idbDeletePrefix(tx.objectStore('kv'), `sync:version:${username}`)
+    // keepCachedData=true 用于「断网强制退出」：此时网络收尾没跑完，本地缓存里是唯一一份
+    // 还没写进 OSS 的改动（配合 dirty:pids 写前队列，下次登录会重放）。
+    // 若这时把缓存清掉，用户刚编辑的内容就彻底丢了，所以只清凭证密文（见文末，永远清）。
+    if (!keepCachedData) {
+      idbDeletePrefix(tx.objectStore('tasks'), `tasks:${prefix}`)
+      idbDeletePrefix(tx.objectStore('trash'), `trash:${prefix}`)
+      idbDeletePrefix(tx.objectStore('repeats'), `repeats:${prefix}`)
+      idbDeletePrefix(tx.objectStore('kv'), `etag:${prefix}`)
+      // Last-Modified 条件请求缓存（读路径 If-Modified-Since 用），与 etag 一一对应，登出一并清除
+      idbDeletePrefix(tx.objectStore('kv'), `lm:${prefix}`)
+      // 墓碑日志缓存：分片 key 为 tombshard:{username}:{projectId}:{YYYY-MM}，
+      // 永久删除长库 key 为 tombpurged:{username}:{projectId}（登出一并清除，避免跨账号残留）
+      idbDeletePrefix(tx.objectStore('kv'), `tombstones:${username}:`)
+      idbDeletePrefix(tx.objectStore('kv'), `tombshard:${username}:`)
+      idbDeletePrefix(tx.objectStore('kv'), `tombpurged:${username}:`)
+      // profile 直接用用户名作 key
+      tx.objectStore('profile').delete(username)
+      // 统计缓存：key 为 `stats:{username}`
+      idbDeletePrefix(tx.objectStore('kv'), `stats:${username}`)
+      // 同步游标：登出即清除，下次登录以全量同步为准（本地数据缓存已清空，增量会漏未变化项目）
+      idbDeletePrefix(tx.objectStore('kv'), `sync:version:${username}`)
+    }
     // 本地凭证密文缓存（离线解锁用）：登出即清除，避免换号/重新登录后残留旧账号密文
+    //（无论是否保留数据缓存，这份密文都必须清掉）
     idbDeletePrefix(tx.objectStore('kv'), `creds:${username}`)
     // 注意：sync:pending:{username}（待发上报队列）刻意保留，登出时先尽力冲刷；
     // 若当时离线，下次同账号登录会补报，避免其它设备漏掉这次变更。

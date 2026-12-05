@@ -6,7 +6,18 @@ import { idbClearUserCache, idbGet, idbPut } from '@/utils/idb'
 import { flushPendingSyncReports } from '@/utils/syncReport'
 import { useUiStore } from './ui'
 import { decryptCreds, deriveUserKey, encryptCreds, passwordVerifier } from '@/utils/crypto'
+import { setOssWritesFenced } from '@/utils/oss'
+import { waitAtMost } from '@/utils/asyncTime'
 import type { CredFields } from '@/types'
+
+/** 登出最多阻塞界面的时长（毫秒）：服务器/OSS 不可达时，浏览器端的收尾请求没有超时兜底，
+ *  逐级等待会把「退出」按钮挂起几十秒甚至更久（用户感知：点了完全没反应）。
+ *  超过这个时长就放弃收尾、立即在本地完成登出——任何情况下点「退出」最多 3 秒必退。 */
+const LOGOUT_MAX_WAIT_MS = 3000
+
+/** 登出/登录的代次：每次登出或登录都自增，用来判断「上一次登出的后台收尾」是否已经过期。
+ *  过期后不得再清空/覆盖当前会话状态（否则会把刚登进来的新账号状态清掉）。 */
+let sessionEpoch = 0
 
 /** ---- 本地凭证密文缓存（离线解锁的前提） ----
  *  encrypted_creds 只由服务器下发，刷新后若服务器不可达就取不到；
@@ -53,6 +64,9 @@ export const useAuthStore = defineStore('auth', {
       const r = await api.login({ username, passwordHash: verifier })
       this.token = r.sessionToken
       setToken(r.sessionToken)
+      // 新会话开始：作废旧登出的后台收尾，并解除登出时立起的 OSS 写入闸门
+      sessionEpoch++
+      setOssWritesFenced(false)
       this.userKey = await deriveUserKey(password, username)
       // 关键修复：先落用户名，再尝试解密 OSS 凭证。否则在 decryptCreds 完成、
       // fetchMe 尚未返回之间，会出现“creds 已就绪但 username 为空串”的窗口，
@@ -112,6 +126,9 @@ export const useAuthStore = defineStore('auth', {
         const r = await api.login({ username: this.username, passwordHash: verifier }, this.token || undefined)
         this.token = r.sessionToken
         setToken(r.sessionToken)
+        // 自动恢复/静默重登成功：作废旧登出的收尾并解除 OSS 写入闸门
+        sessionEpoch++
+        setOssWritesFenced(false)
         this.userKey = await deriveUserKey(pw, this.username)
         this.creds = r.encrypted_creds ? await decryptCreds(this.userKey, r.encrypted_creds) : null
         saveUsername(this.username)
@@ -252,45 +269,107 @@ export const useAuthStore = defineStore('auth', {
         return false
       }
     },
-    async logout() {
-      const username = this.username
-      try {
-        await api.logout()
-      } catch {
-        /* ignore */
-      }
-      // 先尽量落盘未保存变更，再清空内存，避免上次操作丢失或污染下一个账号。
-      // 保存失败不阻塞登出：即使 OSS 写失败也必须完成清空与跳转（BUG-24/39）
+    /** 登出（本地优先，最多 3 秒必退）：
+     *  先在 LOGOUT_MAX_WAIT_MS 内尽力完成收尾（通知服务器注销、把未落盘的变更写回 OSS、
+     *  补报待同步变更），超时就放弃收尾并立起 OSS 写入闸门，随后无论如何都在本地完成登出。
+     *  返回 true 表示收尾按时完成（数据都已写进 OSS）；false 表示被强制退出（未同步的改动
+     *  留在本地缓存里，下次登录由写前队列重放）。
+     *  任何错误都不抛出：登出绝不能因为服务器/OSS 不可达而「点了没反应」。 */
+    async logout(): Promise<boolean> {
+      const username = this.username || getSavedUsername()
+      const epoch = ++sessionEpoch
+      // 收尾在内存态仍完整时立即启动：各 flush 的内存快照拷贝都发生在首个 await 之前，
+      // 因此下面对 store 的 resetAll 不会把它们变成「写空列表」
+      const teardown = this.teardownOnLogout(username)
+      // 硬上限：浏览器端 OSS 请求（aws4fetch 直连 fetch）与部分接口调用没有超时兜底，
+      // 断网/服务器半死时逐级等待会把登出挂起几十秒甚至更久——这正是「退出按钮失效」的根因。
+      // 到点（3 秒）立即放弃收尾，改用本地退出，用户感知固定为「最多 3 秒退出」。
+      const finished = await waitAtMost(teardown, LOGOUT_MAX_WAIT_MS)
+      const graceful = finished === true
+      // 没按时收完 = 网络/OSS 大概率不可达：立闸，让仍在途的 OSS 请求立刻失败，
+      // 避免下面清空 username 后它们继续拼出 users//（空用户名）这类错误路径
+      if (!graceful) setOssWritesFenced(true)
+      await this.finishLocalLogout(username, epoch, graceful)
+      return graceful
+    },
+    /** 登出收尾（尽力而为，永不抛出，永不让登出失败）：通知服务器注销会话 + 冲刷未落盘的
+     *  OSS 写入 + 补报待同步变更/提醒清单。返回 true 表示全部尝试都已结束。 */
+    async teardownOnLogout(username: string): Promise<true> {
       const { useTasksStore } = await import('./tasks')
       const { useProjectsStore } = await import('./projects')
       const { useStatsStore } = await import('./stats')
-      await Promise.allSettled([
-        useTasksStore().flushAll(),
+      const tasks = useTasksStore()
+      // 显式捕获快照：这几步必须在 resetAll 清内存之前“同步进入”各自的拷贝段
+      const writes = Promise.allSettled([
+        tasks.flushAll(),
         useProjectsStore().flushProfile(),
         useStatsStore().flush(),
       ])
-      // 尽力把待发变更上报发给中心服务器（队列按用户隔离，登出时保留、下次登录补报）
-      await flushPendingSyncReports(username)
-      // BUG-1 修复：登出前尽量冲刷待报的提醒清单（须在 resetAll 清空内存之前执行，
-      // 否则 rows 无法从 store 重建）；仍失败则标记保留，下次同账号登录由轮询补报
-      try {
-        await useTasksStore().flushReminderSyncIfPending()
-      } catch {
-        /* 网络失败不阻塞登出：标记已在 IDB，下次登录补报 */
-      }
-      // 登出同样销毁隐私日记内存密钥/解密态与空闲锁（每个账号日记独立，换账号不得残留）
-      const { useDiaryStore } = await import('./diary')
-      useDiaryStore().lock()
-      // AI 起名：清空开关缓存与排队中的任务 id，避免把上个账号的任务带到下个账号
-      const { resetAiNamingState } = await import('@/utils/aiNaming')
-      resetAiNamingState()
+      // 注销会话：纯尽力而为（失败/超时都无所谓，本地登出不等它）
+      const serverLogout = (async () => {
+        try {
+          await api.logout()
+        } catch {
+          /* 服务器不可达/会话已失效：忽略，本地照常登出 */
+        }
+      })()
+      // 补报待同步变更与提醒清单：队列按用户隔离，登出保留，下次同账号登录补报
+      const reports = (async () => {
+        try {
+          await flushPendingSyncReports(username)
+        } catch {
+          /* 网络不可达：保留待发队列 */
+        }
+        try {
+          await tasks.flushReminderSyncIfPending()
+        } catch {
+          /* 网络不可达：标记留在 IDB，下次登录补报 */
+        }
+      })()
+      await Promise.allSettled([writes, serverLogout, reports])
+      return true
+    },
+    /** 本地完成登出（不等任何网络请求）：
+     *  1) 清 token 与记住的密码 —— 路由守卫 /login ⇄ /today 只认 localStorage 里的 token，
+     *     token 不清时 push('/login') 会被重定向回 /today，表现正是「退出按钮点了没反应」；
+     *  2) 销毁隐私日记内存密钥、AI 起名缓存等跨账号不得残留的状态；
+     *  3) 清空各业务仓库内存态（同时取消防抖定时器，避免登出后还在后台写盘）；
+     *  4) 清本地缓存：收尾按时完成 → 全清（下次登录以云端为权威）；
+     *     强制退出 → 保留任务/项目缓存与写前队列的脏标记，让没来得及写进 OSS 的改动
+     *     下次登录时重放，避免静默丢数据（凭证密文缓存无论哪种情况都清除）。 */
+    async finishLocalLogout(username: string, epoch: number, graceful: boolean): Promise<void> {
+      // 已被更新的一次登录/登出接管（比如用户等不及直接重新登录了）：不再动当前会话
+      if (epoch !== sessionEpoch) return
       this.reset()
-      useTasksStore().resetAll()
-      useProjectsStore().resetAll()
-      useStatsStore().resetAll()
-      // 登出后清除该用户在本地的全部缓存，避免旧数据残留：
-      // 下次登录一律以云端为权威，防止把过期数据当成本地数据展示或再次同步回云端造成冲突
-      await idbClearUserCache(username)
+      try {
+        const { useDiaryStore } = await import('./diary')
+        useDiaryStore().lock()
+      } catch {
+        /* 日记模块不可用不影响登出 */
+      }
+      try {
+        const { resetAiNamingState } = await import('@/utils/aiNaming')
+        resetAiNamingState()
+      } catch {
+        /* 忽略 */
+      }
+      try {
+        const { useTasksStore } = await import('./tasks')
+        const { useProjectsStore } = await import('./projects')
+        const { useStatsStore } = await import('./stats')
+        useTasksStore().resetAll()
+        useProjectsStore().resetAll()
+        useStatsStore().resetAll()
+      } catch {
+        /* 忽略 */
+      }
+      // 再次确认没有被新会话接管：清缓存是不可逆操作，绝不能误删新账号的本地数据
+      if (epoch !== sessionEpoch) return
+      try {
+        await idbClearUserCache(username, { keepCachedData: !graceful })
+      } catch {
+        /* IDB 异常不阻塞登出 */
+      }
     },
     /** 刷新/重启后从持久化用户名恢复内存态：自动解锁与 401 自动恢复都依赖 username */
     restoreUser() {

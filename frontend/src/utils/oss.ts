@@ -292,8 +292,36 @@ async function nativeS3Fetch(aws: AwsClient, url: string, init: S3Init): Promise
   throw lastErr
 }
 
+/** ---- 登出写入闸门 ----
+ *  登出（尤其是「超过 3 秒没响应就强制退出」）会把用户名与凭证从内存里清空，此时仍在途的
+ *  OSS 请求如果继续跑完，就会用已经被清空的用户名拼出 `users//...` 这类错误路径（历史上
+ *  「OSS 里多出空用户名文件夹」的成因），或把上一个账号的数据写进下一个账号的命名空间。
+ *  立起闸门后，未完成的请求一律立即失败；下一次登录成功时解闸。 */
+let writesFenced = false
+/** 登出后立闸（强制退出时）/ 登录成功后解闸，由 auth store 调用。 */
+export function setOssWritesFenced(fenced: boolean): void {
+  writesFenced = fenced
+}
+/** 登出闸门拦下的写入：属于「用户已主动退出、请求被主动放弃」的预期情况，
+ *  调用方应安静地放弃这次保存，不要再给用户弹错误提示（此刻界面通常已回到登录页）。 */
+export class OssWritesFencedError extends Error {
+  constructor() {
+    super('已登出，本次 OSS 请求已放弃')
+    this.name = 'OssWritesFencedError'
+  }
+}
+/** 判断错误是否来自登出闸门（调用方据此静默放弃，避免登出后弹一堆「保存失败」） */
+export function isOssWritesFencedError(e: unknown): boolean {
+  return e instanceof OssWritesFencedError
+}
+function assertNotFenced(): void {
+  if (writesFenced) throw new OssWritesFencedError()
+}
+
 /** 统一的 S3 fetch：原生 App 走 CapacitorHttp（带超时/重试），Web/插件端走浏览器 fetch */
 async function s3Fetch(aws: AwsClient, url: string, init: S3Init): Promise<FetchLikeResponse> {
+  // 所有 OSS 读写都会经过这里：闸门立起后（已登出）一律不发请求
+  assertNotFenced()
   if (isNativeRuntime() && CapacitorHttp && typeof CapacitorHttp.request === 'function') {
     return nativeS3Fetch(aws, url, init)
   }

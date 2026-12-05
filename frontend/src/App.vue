@@ -6,6 +6,7 @@ import { useUiStore } from '@/stores/ui'
 import IdleLockBanner from '@/components/diary/IdleLockBanner.vue'
 import AppIcon from '@/components/AppIcon.vue'
 import { idbClearUserCache } from '@/utils/idb'
+import { setOssWritesFenced } from '@/utils/oss'
 import { useTaskSnapshot } from '@/composables/useTaskSnapshot'
 import { stopSyncPoll } from '@/composables/useSyncPoll'
 
@@ -22,6 +23,9 @@ onMounted(() => {
     const username = auth.username
     stopSyncPoll()
     auth.reset()
+    // 会话已失效：立起 OSS 写入闸门，让仍在途的写入立刻失败（否则它们会用已经被清空的
+    // 用户名继续跑完，写出 users// 这类空用户名路径）。下次登录成功时自动解闸。
+    setOssWritesFenced(true)
     // 401 时同样清理项目/任务内存，避免残留其它账号数据
     const { useTasksStore } = await import('@/stores/tasks')
     const { useProjectsStore } = await import('@/stores/projects')
