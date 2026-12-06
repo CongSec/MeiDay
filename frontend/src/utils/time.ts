@@ -27,6 +27,25 @@ export function dateKeyOf(iso: string): string {
   return iso.slice(0, 10)
 }
 
+/**
+ * 任务时间锚（日历横条起点 / 完成耗时起点共用）：
+ * 提醒与开始同时存在时取「较晚者」，只有一个时取那一个，都没有返回空串。
+ * - 常规任务（提醒 ≥ 开始）：结果是提醒时间，与旧的「提醒优先」行为完全一致；
+ * - 当天提前提醒（提醒 < 开始，允许的用法）：结果是开始时间，
+ *   避免把「提前几小时的预告期」算进任务区间，也避免横条从真正开始之前画起。
+ */
+export function taskTimeAnchor(t: { reminderTime?: string | null; startTime?: string | null }): string {
+  const r = t.reminderTime || ''
+  const s = t.startTime || ''
+  if (!r) return s
+  if (!s) return r
+  const rt = new Date(r).getTime()
+  const st = new Date(s).getTime()
+  if (Number.isNaN(rt)) return s
+  if (Number.isNaN(st)) return r
+  return rt >= st ? r : s
+}
+
 export function formatTodayTitle(iso: string): string {
   const [, time] = iso.split('T')
   return `${iso.slice(5, 10)} ${time ? time.slice(0, 5) : ''}`

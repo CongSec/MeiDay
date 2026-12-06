@@ -644,6 +644,11 @@ function repeatDateNextMonth() {
   repeatDateView.value = m === 11 ? { y: y + 1, m: 0 } : { y, m: m + 1 }
 }
 
+/** 两个本地时间输入值（YYYY-MM-DDTHH:MM）是否落在同一个日历日 */
+function sameDay(a: string, b: string): boolean {
+  return a.slice(0, 10) === b.slice(0, 10)
+}
+
 /** BUG-30: 校验开始/截止/提醒时间的先后关系，返回错误文案或 null */
 function validateTimes(start: string, end: string, reminder: string, skipReminderDates = false): string | null {
   const s = start ? new Date(start).getTime() : 0
@@ -653,7 +658,12 @@ function validateTimes(start: string, end: string, reminder: string, skipReminde
   if (skipReminderDates) return null
   const r = reminder ? new Date(reminder).getTime() : 0
   if (r && e && r > e) return '提醒时间不能晚于截止时间'
-  if (s && r && r < s) return '提醒时间不能早于开始时间'
+  // 允许「当天提前提醒」：提醒与开始落在同一个日历日时，提醒可以早于开始
+  // （如 20:00 开始、17:00 提醒）。跨天仍不允许：提醒早于开始那一天会让任务在
+  // 开始日之前就出现在列表/日历里，今日页与项目页口径会分裂，故只拦跨天。
+  if (s && r && r < s && !sameDay(start, reminder)) {
+    return '提醒时间不能早于开始时间（可以当天提前几小时，但不能提前到开始那天之前）'
+  }
   return null
 }
 

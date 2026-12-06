@@ -12,7 +12,7 @@
  */
 import { computed } from 'vue'
 import type { RepeatMaster, Task } from '@/types'
-import { dateKeyOf, todayKey } from '@/utils/time'
+import { dateKeyOf, taskTimeAnchor, todayKey } from '@/utils/time'
 import { formatRepeat, isRepeatDay, rootIdOf } from '@/utils/repeat'
 import AppIcon from '@/components/AppIcon.vue'
 import { useHorizontalDrag } from '@/composables/useHorizontalDrag'
@@ -59,9 +59,10 @@ const cellCount = computed(() => Math.ceil((firstCol.value + daysInMonth.value) 
 const monthFirst = computed(() => `${props.month}-01`)
 const monthLast = computed(() => `${props.month}-${String(daysInMonth.value).padStart(2, '0')}`)
 
-/** 跨天起点：有提醒时间优先，否则用开始时间 */
+/** 跨天起点：取「提醒/开始」中较晚的那个
+ *  （常规任务 = 提醒时间；当天提前提醒时 = 开始时间，横条不会从预告期画起） */
 function taskStart(t: Task): string {
-  return t.reminderTime || t.startTime || ''
+  return taskTimeAnchor(t)
 }
 /** 已完成任务终点：完成时间（updatedAt，缺失时用 endTime 兜底） */
 function taskEnd(t: Task): string {

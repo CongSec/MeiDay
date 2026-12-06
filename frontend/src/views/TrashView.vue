@@ -15,7 +15,7 @@ import type JSZip from 'jszip'
 import { deleteAttachments, downloadAttachment, formatSize } from '@/utils/attachments'
 import { saveBlobToDevice, saveToastText } from '@/utils/saveBlob'
 import { createOssClient } from '@/utils/oss'
-import { dateKeyOf, formatTodayTitle, nowIso, todayKey } from '@/utils/time'
+import { dateKeyOf, formatTodayTitle, nowIso, taskTimeAnchor, todayKey } from '@/utils/time'
 import { mergeRepeatProcessed } from '@/utils/repeat'
 import { logAudit, logAttachmentDeletion, type AttachmentDeletionFile } from '@/utils/audit'
 import { UNCATEGORIZED, type AttachmentMeta, type DeletedProject, type Project, type RepeatRule, type Task } from '@/types'
@@ -1252,12 +1252,13 @@ async function confirmDelete() {
   if (ok) ui.toast('已永久删除')
 }
 
-/** 任务开始时间：有提醒时间优先，否则用开始时间 */
+/** 任务开始时间：取「提醒/开始」中较晚的那个
+ *  （常规任务 = 提醒时间；当天提前提醒时 = 开始时间，耗时不含预告期） */
 function taskStartOf(t: Task): string {
-  return t.reminderTime || t.startTime || ''
+  return taskTimeAnchor(t)
 }
 
-/** 已完成任务耗时：开始（提醒优先）→ 完成时间（updatedAt）；无开始时间无法计算，不显示耗时 */
+/** 已完成任务耗时：起点（提醒/开始取较晚者）→ 完成时间（updatedAt）；无起点无法计算，不显示耗时 */
 function durationText(t: Task): string {
   if (t.status !== 'completed') return ''
   const s = taskStartOf(t)
