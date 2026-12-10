@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { nextTick, onMounted, ref } from 'vue'
 import { api } from '@/api/client'
 import { useUiStore } from '@/stores/ui'
 import ConfirmDialog from './ConfirmDialog.vue'
@@ -30,6 +30,8 @@ const MAX_MINUTES = 1440
 
 const durations = ref<number[]>([])
 const adding = ref(false)
+/** 「＋添加」展开后的时长输入框：展开即自动聚焦，省掉再点一下才能打字 */
+const addInputRef = ref<HTMLInputElement | null>(null)
 const addValue = ref('')
 const addUnit = ref<'min' | 'hour'>('min')
 const addErr = ref('')
@@ -106,6 +108,9 @@ function openAdd() {
   addValue.value = ''
   addUnit.value = 'min'
   addErr.value = ''
+  // 展开后立刻把光标放进时长框：新建/编辑任务时点「＋添加」即可直接敲数字，
+  // 不需要再点一次输入框（等 DOM 渲染完成再 focus，否则 ref 还是 null）
+  void nextTick(() => addInputRef.value?.focus())
 }
 
 /** 校验输入并换算成分钟；不合法时写 addErr 并返回 null。
@@ -186,6 +191,7 @@ async function saveAdd() {
       <!-- ＋添加 / 添加表单：确认＝即用（当前时刻＋时长，不存库）；保存＝写入账号快捷清单 -->
       <div v-if="adding" class="inline-flex items-center gap-1">
         <input
+          ref="addInputRef"
           v-model="addValue"
           type="number"
           min="1"
