@@ -4607,7 +4607,7 @@ export const useTasksStore = defineStore('tasks', {
     },
     /** 恢复一条胶囊记录（回收站任务 / 当天完成的活跃任务）。返回 false 表示**什么都没恢复**，
      *  此时绝不改动胶囊数据（调用方据此提示失败并保留记录，可重试）。 */
-    restore(id: string, toProjectId?: string): boolean {
+    restore(id: string, toProjectId?: string, opts?: { silentAudit?: boolean }): boolean {
       let task: Task | undefined
       let trashPid: string | undefined
       for (const [pid, list] of Object.entries(this.trash)) {
@@ -4748,7 +4748,7 @@ export const useTasksStore = defineStore('tasks', {
         }
         if (!restored) {
           // 什么都没恢复：**保留胶囊记录**（绝不删除用户数据），由调用方提示失败并可重试
-          logAudit('恢复任务失败', safeDetail(`任务ID：${id}，日期：${date}，项目ID：${task.projectId}`))
+          if (!opts?.silentAudit) logAudit('恢复任务失败', safeDetail(`任务ID：${id}，日期：${date}，项目ID：${task.projectId}`))
           return false
         }
         // ⑤ 记录本身从回收站移除：放在「确认恢复成功」之后，失败时记录保留
@@ -4761,7 +4761,7 @@ export const useTasksStore = defineStore('tasks', {
             this._persist(pid)
           }
         }
-        logAudit('恢复任务', safeDetail(`任务ID：${id}，项目ID：${task.projectId}`))
+        if (!opts?.silentAudit) logAudit('恢复任务', safeDetail(`任务ID：${id}，项目ID：${task.projectId}`))
         // 恢复后统一对账：该日重新可见时按时间登记进今日顺序表
         this.reconcileTodayOrder()
         return true
@@ -4800,7 +4800,7 @@ export const useTasksStore = defineStore('tasks', {
       // 恢复重复任务：待办恢复后由任务自己承担后续周期，删除其重复模板避免与模板重复生成/重复提醒；
       // 已完成恢复（历史完成记录）保留重复模板，后续未完成出现继续保留（入舱/恢复都不打断重复链）
       if (!completing) this._deleteMasterForTask(task.id)
-      logAudit('恢复任务', safeDetail(`任务ID：${task.id}，项目ID：${task.projectId}`))
+      if (!opts?.silentAudit) logAudit('恢复任务', safeDetail(`任务ID：${task.id}，项目ID：${task.projectId}`))
       // 恢复后统一对账：恢复的待办若今日可见，按时间重新登记进今日顺序表
       this.reconcileTodayOrder()
       return true
@@ -4892,7 +4892,7 @@ export const useTasksStore = defineStore('tasks', {
       this._persist(task.projectId)
       logAudit(opts?.action || '修改任务', opts?.detail || safeDetail(`任务ID：${task.id}`))
     },
-    permanentDelete(projectId: string, id: string) {
+    permanentDelete(projectId: string, id: string, opts?: { silentAudit?: boolean; skipAttachments?: boolean }) {
       const target =
         (this.tasks[projectId] ?? []).find((t) => t.id === id) ??
         (this.trash[projectId] ?? []).find((t) => t.id === id)
@@ -4949,7 +4949,8 @@ export const useTasksStore = defineStore('tasks', {
       // 永久删除同样清除重复模板，周期提醒全部停止
       this._deleteMasterForTask(id)
       // 同时清理该任务及其子任务在用户 OSS 中的附件二进制
-      if (target) {
+      // （批量删除传 skipAttachments：等整批落盘成功后再统一清理，避免“删了附件、任务却回滚了”）
+      if (target && !opts?.skipAttachments) {
         const auth = useAuthStore()
         const atts = [
           ...(target.attachments ?? []),
@@ -4967,7 +4968,7 @@ export const useTasksStore = defineStore('tasks', {
           })
         }
       }
-      logAudit('永久删除任务', safeDetail(`任务ID：${id}，项目ID：${projectId}`))
+      if (!opts?.silentAudit) logAudit('永久删除任务', safeDetail(`任务ID：${id}，项目ID：${projectId}`))
     },
     /** 项目删除：全部任务（含已有回收站）并入 trash 保留，活跃列表清空 */
     markAllDeleted(projectId: string) {
@@ -6018,6 +6019,289 @@ export const useTasksStore = defineStore('tasks', {
         await idbPut('repeats', repeatsCacheKey(auth.username, pid), list)
       }
       return false
+    },
+    /* ---- 项目图批量操作（多选）：按项目合并写盘，避免逐条各写一轮 OSS ---- */
+
+    /** 批量永久删除（项目图「全选 → 批量永久删除」）：
+     *  写序与单条确认式删除一致（先落防复活墓碑 → 再写 tasks/trash/repeats），
+     *  附件等整批落盘成功后才统一清理并写一条汇总审计；任一项目落盘失败 → 整体回滚。
+     *  `failedIds` 为「记录已不存在」的 id（如别端已清空），不计入删除数。 */
+    async batchPermanentDeleteConfirmed(
+      targets: Array<Pick<Task, 'id' | 'projectId'>>,
+    ): Promise<{ ok: boolean; deleted: number; attachments: number; failedIds: string[] }> {
+      const auth = useAuthStore()
+      /** 命中的记录及其所在项目桶（活跃列表 / 回收站） */
+      const hits: Array<{ task: Task; pid: string }> = []
+      const failedIds: string[] = []
+      const seen = new Set<string>()
+      for (const it of targets) {
+        if (!it?.id || seen.has(it.id)) continue
+        seen.add(it.id)
+        let pid: string | undefined
+        let task: Task | undefined
+        const active = (this.tasks[it.projectId] ?? []).find((t) => t.id === it.id)
+        if (active) {
+          pid = it.projectId
+          task = active
+        } else {
+          const inTrash = (this.trash[it.projectId] ?? []).find((t) => t.id === it.id)
+          if (inTrash) {
+            pid = it.projectId
+            task = inTrash
+          } else {
+            for (const [p, list] of Object.entries(this.trash)) {
+              const t = list.find((x) => x.id === it.id)
+              if (t) {
+                pid = p
+                task = t
+                break
+              }
+            }
+          }
+        }
+        if (task && pid !== undefined) hits.push({ task, pid })
+        else failedIds.push(it.id)
+      }
+      if (!hits.length) return { ok: false, deleted: 0, attachments: 0, failedIds }
+      // 受影响项目：记录所在项目 + 单日记录「承载该日标记」的任务所在项目（与单条删除同口径）
+      const affected = new Set<string>(hits.map((h) => h.pid))
+      const affectedRepeats = new Set<string>()
+      const carrierRefs: Array<{ ref: Task; snap: Task }> = []
+      for (const { task } of hits) {
+        if (task.repeatOccurrence) {
+          const { rootId, date } = task.repeatOccurrence
+          for (const c of occurrenceCarriers(this.all, this.allTrash, rootId, date)) {
+            affected.add(c.projectId)
+            carrierRefs.push({ ref: c, snap: JSON.parse(JSON.stringify(c)) as Task })
+          }
+          for (const [p, ms] of Object.entries(this.repeats)) {
+            if ((ms ?? []).some((m) => (m.rootTaskId ?? m.template.repeatRootId ?? m.id) === rootId)) affectedRepeats.add(p)
+          }
+        }
+        for (const [p, ms] of Object.entries(this.repeats)) {
+          if ((ms ?? []).some((m) => m.sourceTaskId === task.id)) affectedRepeats.add(p)
+        }
+      }
+      const tasksSnap = new Map<string, Task[]>()
+      const trashSnap = new Map<string, Task[]>()
+      const repeatsSnap = new Map<string, RepeatMaster[]>()
+      const tombstonesSnap = new Map<string, TombstoneSnapshot>()
+      for (const pid of affected) {
+        tasksSnap.set(pid, (this.tasks[pid] ?? []).slice())
+        trashSnap.set(pid, (this.trash[pid] ?? []).slice())
+        tombstonesSnap.set(pid, this.snapshotTombstones(pid))
+      }
+      for (const pid of affectedRepeats) {
+        repeatsSnap.set(pid, JSON.parse(JSON.stringify(this.repeats[pid] ?? [])) as RepeatMaster[])
+      }
+      // 附件清单：整批落盘成功后才真正删除（回滚时不误删用户文件）
+      const attachments: AttachmentMeta[] = []
+      const attFiles: Array<{ name: string; taskName: string }> = []
+      for (const { task, pid } of hits) {
+        const own: AttachmentMeta[] = [...(task.attachments ?? [])]
+        for (const sub of task.subtasks ?? []) own.push(...(sub.attachments ?? []))
+        for (const a of own) {
+          attachments.push(a)
+          attFiles.push({ name: ossFileName(a.key) || a.name, taskName: task.name })
+        }
+        this.permanentDelete(pid, task.id, { silentAudit: true, skipAttachments: true })
+      }
+      /** 失败回滚：先还原内存/墓碑，再还原 IDB，最后把墓碑与重复模板写回 OSS */
+      const rollback = async () => {
+        for (const pid of affected) tombstoneDebouncers.get(pid)?.cancel()
+        for (const { ref, snap } of carrierRefs) Object.assign(ref, snap)
+        for (const [pid, snap] of tombstonesSnap) await this.restoreTombstones(pid, snap)
+        for (const [pid, list] of tasksSnap) this.tasks[pid] = list
+        for (const [pid, list] of trashSnap) this.trash[pid] = list
+        for (const [pid, list] of repeatsSnap) this.repeats[pid] = list
+        for (const pid of affected) await this.saveTombstonesNow(pid).catch(() => false)
+        for (const [pid, list] of tasksSnap) {
+          await idbPut('tasks', taskCacheKey(auth.username, pid), list)
+        }
+        for (const [pid, list] of trashSnap) {
+          await idbPut('trash', trashCacheKey(auth.username, pid), list)
+        }
+        for (const [pid, list] of repeatsSnap) {
+          await idbPut('repeats', repeatsCacheKey(auth.username, pid), list)
+          await this.saveRepeatsNow(pid).catch(() => false)
+        }
+      }
+      /** 有界并发：一次最多写 4 个项目，避免批量操作把 OSS 写入连接打满（失败项不中断整批，交由回滚处理） */
+      const WRITE_CONCURRENCY = 4
+      const writeEach = async (pids: string[], fn: (pid: string) => Promise<boolean>): Promise<boolean> => {
+        let allOk = true
+        for (let i = 0; i < pids.length; i += WRITE_CONCURRENCY) {
+          const results = await Promise.all(pids.slice(i, i + WRITE_CONCURRENCY).map(fn))
+          if (!results.every(Boolean)) allOk = false
+        }
+        return allOk
+      }
+      // 先落墓碑再写列表：墓碑写不进去就整体回滚，绝不留下“任务没了、别人还能合并回来”的中间态
+      const tombOk = await writeEach([...affected], (pid) => this.saveTombstonesNow(pid))
+      if (!tombOk) {
+        await rollback()
+        useUiStore().toast('批量永久删除失败：无法写入防复活墓碑，请检查网络后重试', 'error')
+        return { ok: false, deleted: 0, attachments: 0, failedIds }
+      }
+      const okTasksTrash = await writeEach([...affected], (pid) =>
+        Promise.all([this.saveProjectNow(pid), this.saveTrashNow(pid)]).then((r) => r.every(Boolean)),
+      )
+      const ok = okTasksTrash && (await writeEach([...affectedRepeats], (pid) => this.saveRepeatsNow(pid)))
+      if (!ok) {
+        await rollback()
+        useUiStore().toast('批量永久删除失败：保存未完成，已整体回滚，请检查网络后重试', 'error')
+        return { ok: false, deleted: 0, attachments: 0, failedIds }
+      }
+      // 整批落盘成功后才真正删附件（fire-and-forget，与单条永久删除一致）
+      if (attachments.length) {
+        if (auth.creds) void deleteAttachments(auth.creds, attachments)
+        logAttachmentDeletion({
+          source: '批量永久删除任务',
+          count: attachments.length,
+          orphanCount: 0,
+          totalSize: attachments.reduce((s, a) => s + (a.size || 0), 0),
+          files: attFiles,
+        })
+      }
+      logAudit(
+        '批量永久删除任务',
+        safeDetail(`共 ${hits.length} 条，涉及 ${affected.size} 个项目，附件 ${attachments.length} 个`),
+      )
+      return { ok: true, deleted: hits.length, attachments: attachments.length, failedIds }
+    },
+    /** 批量恢复（项目图「全选 → 批量恢复」）：按项目合并写盘。
+     *  个别恢复失败（如重复日擦不掉标记）的记录**保留在胶囊内**并计入 failedIds；
+     *  保存失败则整体回滚（内存 / IDB / 墓碑 / 重复模板）。 */
+    async batchRestoreConfirmed(
+      items: Array<{ id: string; toProjectId?: string }>,
+    ): Promise<{ ok: boolean; restored: number; failedIds: string[] }> {
+      const auth = useAuthStore()
+      const hits: Array<{ task: Task; pid: string; toProjectId?: string }> = []
+      const failedIds: string[] = []
+      const seen = new Set<string>()
+      for (const it of items) {
+        if (!it?.id || seen.has(it.id)) continue
+        seen.add(it.id)
+        let pid: string | undefined
+        let task: Task | undefined
+        for (const [p, list] of Object.entries(this.trash)) {
+          const t = list.find((x) => x.id === it.id)
+          if (t) {
+            pid = p
+            task = t
+            break
+          }
+        }
+        if (!task) {
+          for (const [p, list] of Object.entries(this.tasks)) {
+            const t = list.find((x) => x.id === it.id && x.status === 'completed')
+            if (t) {
+              pid = p
+              task = t
+              break
+            }
+          }
+        }
+        if (task && pid !== undefined) hits.push({ task, pid, toProjectId: it.toProjectId })
+        else failedIds.push(it.id)
+      }
+      if (!hits.length) return { ok: false, restored: 0, failedIds }
+      const affected = new Set<string>()
+      const affectedRepeats = new Set<string>()
+      const carrierRefs: Array<{ ref: Task; snap: Task }> = []
+      for (const h of hits) {
+        affected.add(h.pid)
+        affected.add(h.toProjectId ?? h.pid)
+        const rootId = h.task.repeatOccurrence?.rootId ?? rootIdOf(h.task)
+        if (h.task.repeatOccurrence) {
+          for (const c of occurrenceCarriers(this.all, this.allTrash, rootId, h.task.repeatOccurrence.date)) {
+            affected.add(c.projectId)
+            carrierRefs.push({ ref: c, snap: JSON.parse(JSON.stringify(c)) as Task })
+          }
+        }
+        for (const [p, ms] of Object.entries(this.repeats)) {
+          if (
+            (ms ?? []).some(
+              (m) => (m.rootTaskId ?? m.template.repeatRootId ?? m.id) === rootId || m.sourceTaskId === h.task.id,
+            )
+          ) {
+            affectedRepeats.add(p)
+          }
+        }
+      }
+      const tasksSnap = new Map<string, Task[]>()
+      const trashSnap = new Map<string, Task[]>()
+      const repeatsSnap = new Map<string, RepeatMaster[]>()
+      const tombstonesSnap = new Map<string, TombstoneSnapshot>()
+      for (const pid of affected) {
+        tasksSnap.set(pid, (this.tasks[pid] ?? []).slice())
+        trashSnap.set(pid, (this.trash[pid] ?? []).slice())
+        tombstonesSnap.set(pid, this.snapshotTombstones(pid))
+      }
+      for (const pid of affectedRepeats) {
+        repeatsSnap.set(pid, JSON.parse(JSON.stringify(this.repeats[pid] ?? [])) as RepeatMaster[])
+      }
+      // 恢复会原地改任务对象（status/projectId/updatedAt），失败回滚需要深拷贝快照
+      const taskSnaps = hits.map((h) => ({ ref: h.task, snap: JSON.parse(JSON.stringify(h.task)) as Task }))
+      let restored = 0
+      const inMemoryFailed: string[] = []
+      for (const h of hits) {
+        if (this.restore(h.task.id, h.toProjectId, { silentAudit: true })) restored++
+        else inMemoryFailed.push(h.task.id)
+      }
+      const rollback = async () => {
+        for (const pid of affected) tombstoneDebouncers.get(pid)?.cancel()
+        for (const { ref, snap } of taskSnaps) Object.assign(ref, snap)
+        for (const { ref, snap } of carrierRefs) Object.assign(ref, snap)
+        for (const [pid, snap] of tombstonesSnap) await this.restoreTombstones(pid, snap)
+        for (const [pid, list] of tasksSnap) this.tasks[pid] = list
+        for (const [pid, list] of trashSnap) this.trash[pid] = list
+        for (const [pid, list] of repeatsSnap) this.repeats[pid] = list
+        for (const pid of affected) await this.saveTombstonesNow(pid).catch(() => false)
+        for (const [pid, list] of tasksSnap) {
+          await idbPut('tasks', taskCacheKey(auth.username, pid), list)
+        }
+        for (const [pid, list] of trashSnap) {
+          await idbPut('trash', trashCacheKey(auth.username, pid), list)
+        }
+        for (const [pid, list] of repeatsSnap) {
+          await idbPut('repeats', repeatsCacheKey(auth.username, pid), list)
+          await this.saveRepeatsNow(pid).catch(() => false)
+        }
+        this.reconcileTodayOrder()
+      }
+      /** 有界并发：一次最多写 4 个项目，避免批量操作把 OSS 写入连接打满 */
+      const WRITE_CONCURRENCY = 4
+      const writeEach = async (pids: string[], fn: (pid: string) => Promise<boolean>): Promise<boolean> => {
+        let allOk = true
+        for (let i = 0; i < pids.length; i += WRITE_CONCURRENCY) {
+          const results = await Promise.all(pids.slice(i, i + WRITE_CONCURRENCY).map(fn))
+          if (!results.every(Boolean)) allOk = false
+        }
+        return allOk
+      }
+      // 恢复路径同样先落墓碑（移除恢复任务的墓碑），再写 tasks/trash
+      const tombOk = await writeEach([...affected], (pid) => this.saveTombstonesNow(pid))
+      if (!tombOk) {
+        await rollback()
+        useUiStore().toast('批量恢复失败：无法更新防复活标记，请检查网络后重试', 'error')
+        return { ok: false, restored: 0, failedIds }
+      }
+      const okTasksTrash = await writeEach([...affected], (pid) =>
+        Promise.all([this.saveProjectNow(pid), this.saveTrashNow(pid)]).then((r) => r.every(Boolean)),
+      )
+      const ok = okTasksTrash && (await writeEach([...affectedRepeats], (pid) => this.saveRepeatsNow(pid)))
+      if (!ok) {
+        await rollback()
+        useUiStore().toast('批量恢复失败：保存未完成，已整体回滚，请检查网络后重试', 'error')
+        return { ok: false, restored: 0, failedIds }
+      }
+      const allFailed = [...failedIds, ...inMemoryFailed]
+      logAudit(
+        '批量恢复任务',
+        safeDetail(`成功 ${restored} 条，失败 ${allFailed.length} 条，涉及 ${affected.size} 个项目`),
+      )
+      return { ok: true, restored, failedIds: allFailed }
     },
     /** 确认式批量导入：立即写盘涉及的全部项目，成功才返回 true；失败回滚并返回 false */
     async bulkAddConfirmed(list: Task[]): Promise<boolean> {

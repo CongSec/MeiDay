@@ -61,8 +61,8 @@ function loadExpanded() {
 /** 搜索/筛选期间的手动折叠覆盖：与常规展开记忆分开，避免污染 localStorage 里的展开偏好 */
 const collapsedWhileFiltering = ref<Record<string, boolean>>({})
 function isExpanded(key: string) {
-  // 搜索/筛选期间默认全部展开（命中即见），用户手动折叠的写进覆盖表
-  if (anyCondition.value) return !collapsedWhileFiltering.value[key]
+  // 搜索/筛选/批量模式期间默认全部展开（命中即见），用户手动折叠的写进覆盖表
+  if (anyCondition.value || batchMode.value) return !collapsedWhileFiltering.value[key]
   return !!expanded.value[key]
 }
 
@@ -226,8 +226,8 @@ function currentMonthKey(): string {
 
 /** 折叠/展开项目：所选年份数据已一次性加载进内存，折叠只收拢 UI（不再按需拉取） */
 function toggleGroup(key: string) {
-  // 搜索/筛选期间：只翻转本次会话的覆盖表，不改动常规展开记忆
-  if (anyCondition.value) {
+  // 搜索/筛选/批量模式期间：只翻转本次会话的覆盖表，不改动常规展开记忆
+  if (anyCondition.value || batchMode.value) {
     collapsedWhileFiltering.value = { ...collapsedWhileFiltering.value, [key]: !collapsedWhileFiltering.value[key] }
     return
   }
@@ -238,8 +238,8 @@ function toggleGroup(key: string) {
 
 /** 展开区展示的月份分组：默认只展示最近 N 个月，更早月份通过「加载更早月份」追加（数据已在内存，纯 UI 切片） */
 function visibleMonthGroups(g: TrashGroup): { key: string; tasks: Task[] }[] {
-  // 搜索/筛选期间展示全部命中月份：否则命中项被「加载更早月份」挡住，看起来像没搜到
-  if (anyCondition.value) return g.monthGroups
+  // 搜索/筛选/批量模式期间展示全部命中月份：否则命中项被「加载更早月份」挡住，看起来像没搜到
+  if (anyCondition.value || batchMode.value) return g.monthGroups
   return g.monthGroups.slice(0, visibleMonths.value[g.key] ?? MONTHS_VISIBLE)
 }
 
@@ -618,6 +618,206 @@ const projectGroups = computed<TrashGroup[]>(() => {
 })
 /** 当前展示（筛选后）的任务总数：无条件下即该年份全部胶囊任务数 */
 const hitTotal = computed(() => projectGroups.value.reduce((n, g) => n + trashTotal(g), 0))
+
+/* ---- 项目图批量操作（多选）：筛选 → 全选 → 批量恢复 / 批量永久删除 ---- */
+/** 是否处于批量选择模式（平时界面不变，点「批量操作」才进入） */
+const batchMode = ref(false)
+/** 已勾选的任务 id（可跨项目、分页、月份累积） */
+const selectedIds = ref<Set<string>>(new Set())
+/** 勾选计数：作为 v-memo 依赖，保证勾选/取消时行能刷新 */
+const batchTick = ref(0)
+/** 批量操作进行中：禁用按钮与确认框，防重复提交 */
+const batchBusy = ref(false)
+/** 三种确认框：无条件全选 / 批量永久删除 / 批量恢复 */
+const batchSelectAllOpen = ref(false)
+const batchDeleteOpen = ref(false)
+const batchRestoreOpen = ref(false)
+
+/** 可被批量选中的全集：当前筛选命中的全部记录（跨项目、跨分页、跨未展开月份） */
+const batchAllTasks = computed<Task[]>(() => {
+  const out: Task[] = []
+  const seen = new Set<string>()
+  for (const g of projectGroups.value) {
+    for (const mg of g.monthGroups) {
+      for (const t of mg.tasks) {
+        if (seen.has(t.id)) continue
+        seen.add(t.id)
+        out.push(t)
+      }
+    }
+  }
+  return out
+})
+const batchAllCount = computed(() => batchAllTasks.value.length)
+const batchSelectedTasks = computed(() => batchAllTasks.value.filter((t) => selectedIds.value.has(t.id)))
+const batchSelectedCount = computed(() => batchSelectedTasks.value.length)
+const batchAllSelected = computed(
+  () => batchAllCount.value > 0 && batchSelectedCount.value === batchAllCount.value,
+)
+/** 状态明细：确认框里写清楚「其中已完成 X / 已删除 Y」 */
+function countByStatus(list: Task[]): { completed: number; deleted: number } {
+  let completed = 0
+  let deleted = 0
+  for (const t of list) {
+    if (t.status === 'completed') completed++
+    else if (t.status === 'deleted') deleted++
+  }
+  return { completed, deleted }
+}
+const batchSelectedStat = computed(() => countByStatus(batchSelectedTasks.value))
+const batchAllStat = computed(() => countByStatus(batchAllTasks.value))
+/** 已选里「原项目已不存在」的条数：批量恢复时统一收进第一个现有项目（与单条恢复同规则） */
+const batchOrphanCount = computed(
+  () => batchSelectedTasks.value.filter((t) => !!t.projectId && !projects.byId(t.projectId)).length,
+)
+/** 恢复去向预览：第一个现有项目名；一个都没有时是「恢复的任务」 */
+const batchFallbackName = computed(() => projects.projects[0]?.name ?? '恢复的任务')
+
+const batchSelectAllMessage = computed(
+  () =>
+    `未设置任何搜索或筛选条件，将选中 ${viewYear.value} 年的全部 ${batchAllCount.value} 条记录` +
+    `（已完成 ${batchAllStat.value.completed} 条 / 已删除 ${batchAllStat.value.deleted} 条）。\n` +
+    '全选后仍可逐条取消勾选，再执行批量恢复或删除。',
+)
+const batchDeleteMessage = computed(
+  () =>
+    `将永久删除已选的 ${batchSelectedCount.value} 条记录` +
+    `（已完成 ${batchSelectedStat.value.completed} 条 / 已删除 ${batchSelectedStat.value.deleted} 条）。\n` +
+    '删除后无法恢复，记录对应的附件与重复提醒会一并清理。',
+)
+const batchRestoreMessage = computed(() => {
+  const base =
+    `将把已选的 ${batchSelectedCount.value} 条记录恢复为活跃任务` +
+    `（已完成 ${batchSelectedStat.value.completed} 条 / 已删除 ${batchSelectedStat.value.deleted} 条）。\n` +
+    '已完成记录恢复后仍是已完成（完成时间不变）；已删除记录恢复为待办。'
+  return batchOrphanCount.value
+    ? `${base}\n其中 ${batchOrphanCount.value} 条的原项目已删除，将统一归入「${batchFallbackName.value}」。`
+    : base
+})
+
+/** 进入批量模式：清空已选、展开全部命中项（折叠着看不到要选什么） */
+function enterBatchMode() {
+  batchMode.value = true
+  selectedIds.value = new Set()
+  batchTick.value++
+  collapsedWhileFiltering.value = {}
+}
+/** 退出批量模式：清空已选并关掉所有确认框 */
+function exitBatchMode() {
+  batchMode.value = false
+  selectedIds.value = new Set()
+  batchTick.value++
+  batchSelectAllOpen.value = false
+  batchDeleteOpen.value = false
+  batchRestoreOpen.value = false
+  // 批量期间产生的临时折叠覆盖一并清掉（恢复常规展开记忆）
+  collapsedWhileFiltering.value = {}
+}
+function isSelected(t: Task): boolean {
+  return selectedIds.value.has(t.id)
+}
+function toggleSelect(t: Task) {
+  const next = new Set(selectedIds.value)
+  if (next.has(t.id)) next.delete(t.id)
+  else next.add(t.id)
+  selectedIds.value = next
+  batchTick.value++
+}
+/** 点「全选」：已有搜索/筛选条件 → 直接选中全部命中；什么条件都没有 → 先弹醒目确认 */
+function askSelectAll() {
+  if (batchAllSelected.value) {
+    selectedIds.value = new Set()
+    batchTick.value++
+    return
+  }
+  if (!anyCondition.value) {
+    batchSelectAllOpen.value = true
+    return
+  }
+  selectAllNow()
+}
+function selectAllNow() {
+  selectedIds.value = new Set(batchAllTasks.value.map((t) => t.id))
+  batchTick.value++
+  batchSelectAllOpen.value = false
+}
+function askBatchDelete() {
+  if (!batchSelectedCount.value || batchBusy.value) return
+  batchDeleteOpen.value = true
+}
+function askBatchRestore() {
+  if (!batchSelectedCount.value || batchBusy.value) return
+  batchRestoreOpen.value = true
+}
+/** 批量永久删除：确认后一次性交给 store 按项目合并写盘 */
+async function confirmBatchDelete() {
+  if (batchBusy.value) return
+  const list = batchSelectedTasks.value
+  if (!list.length) {
+    batchDeleteOpen.value = false
+    return
+  }
+  batchBusy.value = true
+  try {
+    const res = await tasks.batchPermanentDeleteConfirmed(list.map((t) => ({ id: t.id, projectId: t.projectId })))
+    batchDeleteOpen.value = false
+    if (!res.ok) return // store 已弹错误提示：保留已选，让用户重试
+    const skipped = res.failedIds.length ? `，${res.failedIds.length} 条已不存在被跳过` : ''
+    ui.toast(
+      res.attachments
+        ? `已永久删除 ${res.deleted} 条（附件 ${res.attachments} 个）${skipped}`
+        : `已永久删除 ${res.deleted} 条${skipped}`,
+    )
+    exitBatchMode()
+  } finally {
+    batchBusy.value = false
+  }
+}
+/** 批量恢复：原项目已删除的任务统一收进一个目标项目（与单条恢复同规则） */
+async function confirmBatchRestore() {
+  if (batchBusy.value) return
+  const list = batchSelectedTasks.value
+  if (!list.length) {
+    batchRestoreOpen.value = false
+    return
+  }
+  let fallbackPid: string | undefined
+  if (list.some((t) => t.projectId && !projects.byId(t.projectId))) {
+    const fallback = projects.projects[0]
+    if (fallback) {
+      fallbackPid = fallback.id
+    } else {
+      const p = projects.addProject('恢复的任务')
+      await projects.saveNow()
+      fallbackPid = p.id
+    }
+  }
+  batchBusy.value = true
+  try {
+    const items = list.map((t) => ({
+      id: t.id,
+      toProjectId: t.projectId && !projects.byId(t.projectId) ? fallbackPid : undefined,
+    }))
+    const res = await tasks.batchRestoreConfirmed(items)
+    batchRestoreOpen.value = false
+    if (!res.ok) return
+    ui.toast(
+      res.failedIds.length
+        ? `已恢复 ${res.restored} 条，${res.failedIds.length} 条未能恢复（仍留在胶囊，可稍后重试）`
+        : `已恢复 ${res.restored} 条`,
+    )
+    exitBatchMode()
+  } finally {
+    batchBusy.value = false
+  }
+}
+/** 搜索/筛选条件、年份或视图变化：自动退出批量模式，避免带着旧选择误操作 */
+watch([searchQuery, statusCompleted, statusDeleted, timeField, timeFrom, timeTo], () => {
+  if (batchMode.value) exitBatchMode()
+})
+watch([viewMode, viewYear], () => {
+  if (batchMode.value) exitBatchMode()
+})
 /** 回收站项目名列表分页：每页 20 个；进入/重新扫描回到第 1 页，翻页时收起全部项目 */
 const PAGE_SIZE = 20
 const page = ref(1)
@@ -1476,24 +1676,93 @@ async function confirmCalendarDelete() {
         </template>
         <div class="ml-auto flex items-center gap-1.5">
           <button
-            class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-60"
-            title="导出当前筛选/搜索结果（未筛选时导出所选年份全部胶囊任务）为 CSV"
-            :disabled="csvBusy"
-            @click="exportCsv"
+            v-if="!batchMode"
+            class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+            title="进入批量选择模式：筛选后全选，批量恢复或批量永久删除"
+            @click="enterBatchMode"
           >
-            <AppIcon name="download" :size="12" class="text-slate-500" />
-            {{ csvBusy ? '导出中…' : '导出CSV' }}
+            <AppIcon name="check-circle" :size="12" class="text-slate-500" />
+            批量操作
+          </button>
+          <template v-if="!batchMode">
+            <button
+              class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+              title="导出当前筛选/搜索结果（未筛选时导出所选年份全部胶囊任务）为 CSV"
+              :disabled="csvBusy"
+              @click="exportCsv"
+            >
+              <AppIcon name="download" :size="12" class="text-slate-500" />
+              {{ csvBusy ? '导出中…' : '导出CSV' }}
+            </button>
+            <button
+              v-if="anyCondition"
+              class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-500 hover:bg-slate-50"
+              title="清空关键词与全部筛选条件"
+              @click="resetFilters"
+            >
+              <AppIcon name="close" :size="12" />
+              重置
+            </button>
+          </template>
+        </div>
+      </div>
+
+      <!-- 批量操作条：勾选模式下替换导出/重置，全选范围覆盖当前筛选命中的全部记录 -->
+      <div
+        v-if="batchMode"
+        class="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-brand/30 bg-brand/5 px-2.5 py-2"
+      >
+        <span class="text-xs font-medium text-slate-700">
+          已选 {{ batchSelectedCount }} / {{ batchAllCount }} 条
+        </span>
+        <span class="text-[11px] text-slate-400">
+          已完成 {{ batchSelectedStat.completed }} · 已删除 {{ batchSelectedStat.deleted }}
+        </span>
+        <div class="ml-auto flex flex-wrap items-center gap-1.5">
+          <button
+            class="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-60"
+            :disabled="!batchAllCount || batchBusy"
+            :title="batchAllSelected ? '取消全部勾选' : '全选当前筛选命中的全部记录'"
+            @click="askSelectAll"
+          >
+            <AppIcon name="check" :size="12" class="text-slate-500" />
+            {{ batchAllSelected ? '取消全选' : `全选（共 ${batchAllCount} 条）` }}
           </button>
           <button
-            v-if="anyCondition"
+            class="inline-flex items-center gap-1 rounded-lg border border-brand/30 px-2.5 py-1.5 text-xs text-brand hover:bg-brand/5 disabled:opacity-60"
+            :disabled="!batchSelectedCount || batchBusy"
+            title="批量恢复为活跃任务"
+            @click="askBatchRestore"
+          >
+            <AppIcon name="rotate-ccw" :size="12" class="shrink-0" />
+            批量恢复
+          </button>
+          <button
+            class="inline-flex items-center gap-1 rounded-lg border border-red-200 px-2.5 py-1.5 text-xs text-red-500 hover:bg-red-50 disabled:opacity-60"
+            :disabled="!batchSelectedCount || batchBusy"
+            title="批量永久删除（不可恢复）"
+            @click="askBatchDelete"
+          >
+            <AppIcon name="trash" :size="12" class="shrink-0" />
+            {{ batchBusy ? '处理中…' : '批量永久删除' }}
+          </button>
+          <button
             class="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-500 hover:bg-slate-50"
-            title="清空关键词与全部筛选条件"
-            @click="resetFilters"
+            :disabled="batchBusy"
+            title="退出批量模式"
+            @click="exitBatchMode"
           >
             <AppIcon name="close" :size="12" />
-            重置
+            退出批量
           </button>
         </div>
+      </div>
+
+      <div v-if="batchMode" class="mt-1.5 space-y-0.5 text-[11px] text-slate-400">
+        <p>全选覆盖当前筛选命中的全部记录（含未展开的项目与月份）；未设置条件时全选会先弹确认。</p>
+        <p v-if="batchSelectedCount && batchOrphanCount" class="text-amber-600">
+          {{ batchOrphanCount }} 条的原项目已删除，恢复时会统一归入「{{ batchFallbackName }}」。
+        </p>
       </div>
 
       <!-- 结果统计 / 口径提示 -->
@@ -1550,11 +1819,20 @@ async function confirmCalendarDelete() {
               <div
                 v-for="t in mg.tasks"
                 :key="t.id"
-                v-memo="[t.id, t.name, t.status, t.updatedAt, t.projectId, searchQuery, timeField, statusCompleted, statusDeleted]"
-                class="cursor-pointer bg-white rounded-lg border border-slate-200 p-4 flex flex-wrap items-center gap-3 hover:bg-slate-50/60"
-                title="点击编辑该任务"
-                @click="openEdit(t)"
+                v-memo="[t.id, t.name, t.status, t.updatedAt, t.projectId, searchQuery, timeField, statusCompleted, statusDeleted, batchMode, batchTick]"
+                class="cursor-pointer bg-white rounded-lg border p-4 flex flex-wrap items-center gap-3 hover:bg-slate-50/60"
+                :class="batchMode && isSelected(t) ? 'border-brand bg-brand/5' : 'border-slate-200'"
+                :title="batchMode ? '点击勾选 / 取消勾选该任务' : '点击编辑该任务'"
+                @click="batchMode ? toggleSelect(t) : openEdit(t)"
               >
+                <input
+                  v-if="batchMode"
+                  type="checkbox"
+                  class="h-4 w-4 shrink-0 cursor-pointer accent-brand"
+                  :checked="isSelected(t)"
+                  :title="isSelected(t) ? '取消勾选' : '勾选该任务'"
+                  @click.stop="toggleSelect(t)"
+                />
               <div class="flex-1 min-w-0">
                 <div class="flex items-center gap-2">
                   <span class="text-sm font-medium text-slate-700 truncate">{{ t.name || '未命名任务' }}</span>
@@ -1581,8 +1859,8 @@ async function confirmCalendarDelete() {
                   <span v-if="hitHintOf(t)" class="text-brand/70">{{ hitHintOf(t) }}</span>
                 </div>
               </div>
-              <!-- 操作按钮：窄屏换行到下一行并均分宽度，任务信息占满整行；宽屏保持右侧横排 -->
-              <div class="w-full sm:w-auto flex items-center gap-1.5">
+              <!-- 操作按钮：批量模式下隐藏，避免与勾选点击冲突（窄屏换行到下一行并均分宽度） -->
+              <div v-if="!batchMode" class="w-full sm:w-auto flex items-center gap-1.5">
                 <button
                   class="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg text-xs text-slate-600 border border-slate-200 hover:bg-slate-50 flex-1 sm:flex-none shrink-0"
                   title="编辑任务"
@@ -1608,7 +1886,7 @@ async function confirmCalendarDelete() {
             </div>
         </div>
         <button
-          v-if="!anyCondition && (visibleMonths[g.key] ?? MONTHS_VISIBLE) < g.monthGroups.length"
+          v-if="!anyCondition && !batchMode && (visibleMonths[g.key] ?? MONTHS_VISIBLE) < g.monthGroups.length"
           class="mt-1 w-full py-2 rounded-lg text-xs text-brand border border-brand/30 hover:bg-brand/5"
           @click="loadMoreGroup(g.key)"
         >
@@ -1700,6 +1978,36 @@ async function confirmCalendarDelete() {
         />
       </template>
     </div>
+
+    <!-- 批量操作确认：未筛选时全选 / 批量永久删除 / 批量恢复 -->
+    <ConfirmDialog
+      :open="batchSelectAllOpen"
+      title="全选本年全部记录"
+      :message="batchSelectAllMessage"
+      :confirm-text="`全选 ${batchAllCount} 条`"
+      :disabled="batchBusy"
+      @confirm="selectAllNow"
+      @cancel="batchSelectAllOpen = false"
+    />
+    <ConfirmDialog
+      :open="batchDeleteOpen"
+      title="批量永久删除"
+      :message="batchDeleteMessage"
+      confirm-text="永久删除"
+      :danger="true"
+      :disabled="batchBusy"
+      @confirm="confirmBatchDelete"
+      @cancel="batchDeleteOpen = false"
+    />
+    <ConfirmDialog
+      :open="batchRestoreOpen"
+      title="批量恢复"
+      :message="batchRestoreMessage"
+      :confirm-text="`恢复 ${batchSelectedCount} 条`"
+      :disabled="batchBusy"
+      @confirm="confirmBatchRestore"
+      @cancel="batchRestoreOpen = false"
+    />
 
     <ConfirmDialog
       :open="!!deleteTarget"
