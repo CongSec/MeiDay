@@ -154,11 +154,18 @@ function matchTime(t: Task): boolean {
   if (timeTo.value && k > timeTo.value) return false
   return true
 }
+/** 空名字任务的展示名：卡片标题与导出 CSV 都显示「未命名任务」，搜索也按这个占位名匹配 */
+const UNNAMED_TASK_NAME = '未命名任务'
+/** 任务「在界面上看到的名字」：名字为空时就是占位名「未命名任务」 */
+function displayTaskName(t: Task): string {
+  return t.name || UNNAMED_TASK_NAME
+}
 /** 关键词谓词：任务名 / 描述 / 子任务名 / 子任务描述 / 附件名（含子任务附件） */
 function matchKeyword(t: Task, q: string): boolean {
   if (!q) return true
   const hit = (s?: string) => !!s && s.toLowerCase().includes(q)
-  if (hit(t.name) || hit(t.description)) return true
+  // 空名字任务按卡片上显示的「未命名任务」参与搜索：搜「未命名」也能命中
+  if (hit(displayTaskName(t)) || hit(t.description)) return true
   for (const sb of t.subtasks ?? []) if (hit(sb.name) || hit(sb.description)) return true
   const attHit = (arr?: AttachmentMeta[]) => (arr ?? []).some((a) => hit(a.name))
   if (attHit(t.attachments)) return true
@@ -169,7 +176,7 @@ function matchKeyword(t: Task, q: string): boolean {
 function keywordHitHint(t: Task, q: string): string {
   if (!q) return ''
   const hit = (s?: string) => !!s && s.toLowerCase().includes(q)
-  if (hit(t.name) || hit(t.description)) return ''
+  if (hit(displayTaskName(t)) || hit(t.description)) return ''
   for (const sb of t.subtasks ?? []) {
     if (hit(sb.name) || hit(sb.description)) return `命中子任务：${sb.name || '未命名子任务'}`
   }
