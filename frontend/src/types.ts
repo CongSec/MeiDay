@@ -202,19 +202,11 @@ export interface CredFields {
   aiModel?: string
   /** AI 自动起名：API Key（浏览器直接调用大模型用，服务端拿不到明文） */
   aiKey?: string
-  /** 语音识别：服务商预设（auto=按地址自动判别 / deepseek / dashscope / openai）。
-   *  留空按 auto 处理。与上面的 aiBaseUrl 各自独立：语音和起名可以用不同的服务商。 */
-  asrProvider?: string
-  /** 语音识别：接口地址（留空按 AI 服务地址与服务商自动推导） */
-  asrUrl?: string
-  /** 语音识别：模型名（留空按服务商默认） */
+  /** 语音识别：模型名（可留空 → 按 AI 服务地址自动选默认语音模型）。
+   *  地址与 Key 一律复用上面的 AI 配置，不单独维护一套；只有服务商要求特殊模型名
+   *  （如百炼的 qwen3-asr-flash、硅基流动的 SenseVoiceSmall）时才需要在这里填。 */
   asrModel?: string
-  /** 语音识别：API Key（留空复用上面的 AI Key） */
-  asrKey?: string
 }
-
-/** 语音识别服务商：auto=按接口地址自动判别 */
-export type AsrProvider = 'auto' | 'deepseek' | 'dashscope' | 'openai'
 
 /** 语音接口的三种请求形状（不同服务商只是这三种的组合）：
  *  - deepseek：POST {base}/v1/tools/asr，multipart 里塞 file

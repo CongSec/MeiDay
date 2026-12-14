@@ -18,7 +18,7 @@ import { compareAutoTasks } from '@/utils/task'
 import type { Subtask, Task, TaskDraft } from '@/types'
 import { useNow } from '@/composables/useNow'
 import { taskCompleteFeedback, vibrateSubtaskComplete } from '@/utils/taskFeedback'
-import { startVoiceCapture } from '@/composables/useVoiceInput'
+import { cancelVoiceCapture, commitVoiceCapture } from '@/composables/useVoiceInput'
 import { parseTaskFromSpeech } from '@/utils/aiTaskParse'
 
 const auth = useAuthStore()
@@ -250,35 +250,38 @@ async function openNew() {
   }
 }
 
-/** 语音新建：长按加号唤起；今日页的默认开始时间是“今天当前时刻”。
- *  识别或解析失败都不丢用户的话——原话会落到描述里，弹窗照常打开。 */
-async function openVoiceNew() {
-  if (!auth.creds) {
+/** 语音新建：长按加号判定成立时调用（麦克风其实在手指按下那一刻就已经开了）。
+ *  这里只负责「拿到文字之后怎么整理成任务」：
+ *  - 项目列表放在录音之后加载——它只影响分类，不该挡在开麦前面；
+ *  - 识别或解析失败都不丢用户的话，原话会落到描述里，弹窗照常打开；
+ *  - 录音/识别本身失败时退回普通新建，保证用户不会卡在一个没反应的界面。 */
+function openVoiceNew() {
+  const creds = auth.creds
+  if (!creds) {
     ui.toast('还没有可用的凭证，请先在设置页完成配置', 'error')
+    cancelVoiceCapture()
     return
   }
-  const creds = auth.creds
-  try {
-    await projects.ensureLoaded()
-  } catch {
-    /* 项目没加载出来也能建，只是分类会落到默认 */
-  }
-  const r = await startVoiceCapture(async (text) => {
-    let draft: TaskDraft
-    try {
-      draft = await parseTaskFromSpeech(creds, text, {
-        page: 'today',
-        projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
+  commitVoiceCapture(
+    async (text) => {
+      await projects.ensureLoaded().catch(() => {
+        /* 项目没加载出来也能建，只是分类会落到默认 */
       })
-    } catch (e) {
-      // 解析失败：保留原话，别让用户白说一遍
-      draft = { description: text, transcript: text }
-      ui.toast((e as Error)?.message || '智能解析失败，原话已保留在描述里', 'error')
-    }
-    openNewWithDraft(draft)
-  })
-  // 录音/识别本身失败：退回普通新建，保证用户不会卡在一个没反应的界面
-  if (!r.ok && r.reason && r.reason !== '已取消' && !modalOpen.value) void openNew()
+      let draft: TaskDraft
+      try {
+        draft = await parseTaskFromSpeech(creds, text, {
+          page: 'today',
+          projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
+        })
+      } catch (e) {
+        // 解析失败：保留原话，别让用户白说一遍
+        draft = { description: text, transcript: text }
+        ui.toast((e as Error)?.message || '智能解析失败，原话已保留在描述里', 'error')
+      }
+      openNewWithDraft(draft)
+    },
+    { onAbort: () => { if (!modalOpen.value) void openNew() } },
+  )
 }
 
 /** 用草稿打开新建弹窗（不再重置草稿，供语音路径复用） */

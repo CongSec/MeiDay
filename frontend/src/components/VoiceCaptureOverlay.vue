@@ -9,6 +9,10 @@ import { voiceState, cancelVoiceCapture, stopVoiceCapture } from '@/composables/
 
 const visible = computed(() => voiceState.phase !== 'idle')
 const recording = computed(() => voiceState.phase === 'recording')
+/** 已经在识别/整理（区别于「正在打开麦克风」的准备态） */
+const thinking = computed(
+  () => voiceState.phase === 'transcribing' || voiceState.phase === 'processing',
+)
 const elapsedText = computed(() => {
   const ms = voiceState.elapsed
   const s = Math.floor(ms / 1000)
@@ -57,7 +61,7 @@ function onCancel() {
       <div v-else class="flex flex-col items-center py-2">
         <span class="inline-block w-7 h-7 border-[3px] border-brand/25 border-t-brand rounded-full animate-spin" />
         <div class="mt-3 text-sm font-medium text-slate-700">{{ voiceState.label || '处理中…' }}</div>
-        <div class="mt-1 text-[11px] text-slate-400">正在用你自己的语音服务识别，音频不经过 MeiDay 服务器</div>
+        <div v-if="thinking" class="mt-1 text-[11px] text-slate-400">正在用你自己的语音服务识别，音频不经过 MeiDay 服务器</div>
       </div>
 
       <div class="mt-4 flex gap-2" data-voice-controls>

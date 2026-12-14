@@ -18,6 +18,7 @@ export type VoiceRecordErrorKind =
   | 'unsupported' // 当前环境没有麦克风能力（非安全上下文 / 老 WebView）
   | 'denied' // 用户或系统拒绝了麦克风授权
   | 'busy' // 设备被别的应用占用
+  | 'short' // 录到的音频太短（基本是误触，不必白跑一次识别）
   | 'unknown'
 
 export class VoiceRecordError extends Error {
@@ -143,6 +144,9 @@ export async function startRecording(): Promise<RecordingSession> {
   source.connect(processor)
   processor.connect(mute)
   mute.connect(ctx.destination)
+  // 个别 WebView 会把新建的 AudioContext 停在 suspended 状态（此时 onaudioprocess 不触发，
+  // 等于一点声音都没录到）。按下就开麦的链路里这是在用户手势链上创建的，resume 一般都能成功。
+  if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
 
   let finished = false
   /** 收尾：停轨道、断开节点、关上下文（无论成功/取消都要走这里，避免麦克风一直亮着） */
@@ -188,7 +192,7 @@ export async function startRecording(): Promise<RecordingSession> {
       // 按真实采样率算时长（比 Date.now 更准，也用于判断“太短”）
       const durationMs = Math.round((samples.length / ctx.sampleRate) * 1000)
       if (durationMs < MIN_RECORD_MS) {
-        throw new VoiceRecordError('说得太短了，再说一遍吧', 'unknown')
+        throw new VoiceRecordError('说得太短了，再说一遍吧', 'short')
       }
       const pcm16 = needsResample ? downsampleTo16k(samples, ctx.sampleRate) : samples
       const wav = encodeWav(pcm16, TARGET_SAMPLE_RATE)
@@ -265,10 +269,4 @@ function blobToBase64(blob: Blob): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('读取录音失败'))
     reader.readAsDataURL(blob)
   })
-}
-
-/** 生成一段 0.5 秒的静音 WAV：设置页「测试语音识别」用（不发真声音，也不产生内容） */
-export function silentWav(seconds = 0.5): Blob {
-  const n = Math.round(TARGET_SAMPLE_RATE * seconds)
-  return new Blob([encodeWav(new Float32Array(n), TARGET_SAMPLE_RATE)], { type: 'audio/wav' })
 }

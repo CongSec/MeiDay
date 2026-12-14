@@ -18,6 +18,7 @@ import { ensureLegalCalendar } from '@/utils/legalWorkday'
 import { api, type AnnouncementItem } from '@/api/client'
 import AnnouncementModal from '@/components/AnnouncementModal.vue'
 import VoiceCaptureOverlay from '@/components/VoiceCaptureOverlay.vue'
+import { prearmVoiceCapture } from '@/composables/useVoiceInput'
 import type { Task } from '@/types'
 
 const auth = useAuthStore()
@@ -385,9 +386,12 @@ async function onImported(list: Task[]) {
 }
 
 /** ---- 右下角悬浮加号：短按=普通新建，长按=语音新建 ----
- * 长按判定放在 pointerdown 计时器里，短按仍走原来的 click；
- * 长按触发后这一次 click 会被丢弃，避免“录音刚开始又弹了个空弹窗”。 */
-const FAB_LONG_PRESS_MS = 450
+ * 关键改动：手指按下就开麦（prearm），**不等长按判定**。
+ * 安卓上「申请麦克风 → 真的开始收音」本身就有几十~几百毫秒的物理延迟，这段时间的声音
+ * 事后补不回来；如果等 0.45 秒长按判定成立才去开麦，开头那一两个字必然丢。
+ * 长按判定只决定「要不要把这次按下当成语音」（显示浮层、震动、进语音），不再决定开麦时机。
+ * 短按松手时，这段刚开的麦克风直接丢弃——不上传、不保存，普通新建照常。 */
+const FAB_LONG_PRESS_MS = 300
 let fabHoldTimer: number | undefined
 let fabLongFired = false
 
@@ -402,21 +406,21 @@ function onFabPointerDown(e: PointerEvent) {
   if (e.pointerType === 'mouse' && e.button !== 0) return
   fabLongFired = false
   clearFabHold()
+  // 当前页面没注册语音入口（比如设置页）就什么都不做，别误触发
+  if (!mobileActions.voiceNewTask) return
+  // 先开麦：用户一开口它就在录，跟长按判定赛跑
+  prearmVoiceCapture(e.pointerId)
   fabHoldTimer = window.setTimeout(() => {
     fabHoldTimer = undefined
-    // 当前页面没注册语音入口（比如设置页）就什么都不做，别误触发
     if (!mobileActions.voiceNewTask) return
     fabLongFired = true
-    try {
-      navigator.vibrate?.(15)
-    } catch {
-      /* 不支持振动的环境忽略 */
-    }
     mobileActions.voiceNewTask()
   }, FAB_LONG_PRESS_MS)
 }
 
 function onFabPointerUp() {
+  // 只负责撤销「还可能要长按」的计时；松手怎么处理由 useVoiceInput 的窗口级监听收尾
+  // （浮层一出现就盖住了加号，pointerup 未必落在按钮上，所以不能依赖这里）
   clearFabHold()
 }
 

@@ -11,7 +11,7 @@
  * 设置页也可以手动指定服务商，避免地址是自建网关时判错。
  */
 
-import type { AsrProvider, AsrShape, CredFields } from '@/types'
+import type { AsrShape, CredFields } from '@/types'
 import { DEFAULT_AI_BASE_URL } from './aiTitle'
 
 /** 解析完成的识别配置 */
@@ -55,16 +55,14 @@ function originOf(url: string): string {
   }
 }
 
-/** 未填语音地址时，按 AI 地址推导一个默认值 */
+/** 取语音识别用的基础地址：一律用「AI 自动起名」那栏填的服务地址（没有就内置默认） */
 export function defaultAsrBase(creds: CredFields): string {
   return trimSlash((creds.aiBaseUrl ?? '').trim() || DEFAULT_AI_BASE_URL)
 }
 
-/** 按服务商 + 地址判断请求形状；auto 时按主机名猜，猜不出来按 openai */
+/** 按 AI 服务地址的域名判断请求形状；认不出来按 openai（事实标准）。 */
 export function resolveAsrShape(creds: CredFields): AsrShape {
-  const explicit = ((creds.asrProvider ?? '').trim() || 'auto') as AsrProvider
-  if (explicit === 'deepseek' || explicit === 'dashscope' || explicit === 'openai') return explicit
-  const probe = (((creds.asrUrl ?? '').trim() || (creds.aiBaseUrl ?? '').trim()) || DEFAULT_AI_BASE_URL).toLowerCase()
+  const probe = defaultAsrBase(creds).toLowerCase()
   if (probe.includes('api.deepseek.com')) return 'deepseek'
   if (probe.includes('dashscope') || probe.includes('aliyuncs.com') || probe.includes('qwencloud')) return 'dashscope'
   return 'openai'
@@ -113,22 +111,24 @@ function labelOf(shape: AsrShape): string {
   return 'OpenAI 兼容语音识别'
 }
 
-/** 汇总当前凭证下的语音识别配置 */
+/** 汇总当前凭证下的语音识别配置：地址与 Key 全部复用「AI 自动起名」那栏，
+ *  模型名优先用设置里的「语音模型」，留空则按服务商给内置默认。 */
 export function resolveAsrConfig(creds: CredFields): AsrConfig {
   const shape = resolveAsrShape(creds)
-  const rawUrl = (creds.asrUrl ?? '').trim() || defaultAsrBase(creds)
-  const endpoint = asrEndpointOf(shape, rawUrl)
+  const endpoint = asrEndpointOf(shape, defaultAsrBase(creds))
   const model = (creds.asrModel ?? '').trim() || defaultAsrModel(shape, endpoint)
-  const key = ((creds.asrKey ?? '').trim() || (creds.aiKey ?? '').trim())
+  const key = (creds.aiKey ?? '').trim()
   return { shape, endpoint, model, key, label: labelOf(shape) }
 }
 
 /** 配置是否可用（地址要有、Key 要有；openai 形状还要求有模型，否则服务端会 400） */
 export function asrConfigProblem(cfg: AsrConfig): string | null {
-  if (!cfg.endpoint) return '还没有填语音识别地址'
-  if (!/^https?:\/\//i.test(cfg.endpoint)) return '语音识别地址必须以 http:// 或 https:// 开头'
-  if (!cfg.key) return '还没有填语音识别 Key（也没填 AI Key 可复用）'
-  if (cfg.shape === 'openai' && !cfg.model) return 'OpenAI 兼容的语音接口需要填模型名（如 whisper-1、FunAudioLLM/SenseVoiceSmall）'
+  if (!cfg.endpoint) return '还没有填 AI 服务地址'
+  if (!/^https?:\/\//i.test(cfg.endpoint)) return 'AI 服务地址必须以 http:// 或 https:// 开头'
+  if (!cfg.key) return '还没有填 AI 的 API Key（语音识别复用它）'
+  if (cfg.shape === 'openai' && !cfg.model) {
+    return '这个 AI 服务地址需要指定语音模型：请在设置页「语音模型」填 whisper-1 / FunAudioLLM/SenseVoiceSmall 之类的模型名'
+  }
   return null
 }
 

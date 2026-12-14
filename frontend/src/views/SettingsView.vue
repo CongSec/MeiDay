@@ -17,7 +17,6 @@ import type { CredFields } from '@/types'
 import { testAiConnection } from '@/utils/aiTitle'
 import { buildAiTestLogDetail } from '@/utils/aiLog'
 import { setAiEnabledCache } from '@/utils/aiNaming'
-import { testAsrConnection } from '@/utils/voiceAsr'
 
 const auth = useAuthStore()
 const ui = useUiStore()
@@ -72,9 +71,6 @@ async function setNotifyPref(key: 'login_success' | 'login_failed', val: boolean
 const aiBusy = ref(false)
 const aiTesting = ref(false)
 const aiTestMsg = ref<{ ok: boolean; text: string } | null>(null)
-/** 语音识别「测试」的独立状态（和对话模型的测试互不影响） */
-const asrTesting = ref(false)
-const asrTestMsg = ref<{ ok: boolean; text: string } | null>(null)
 
 async function setAiEnabled(val: boolean) {
   notifySaving.value = true
@@ -92,50 +88,23 @@ async function setAiEnabled(val: boolean) {
   }
 }
 
-/** 保存 AI 三项 + 语音识别四项：只更新凭证里的这些字段，不动 OSS/SMTP，也不重载数据 */
+/** 保存 AI 三项 + 可选的语音模型：只更新凭证里的这些字段，不动 OSS/SMTP，也不重载数据 */
 async function saveAiSettings() {
   aiTestMsg.value = null
-  asrTestMsg.value = null
   aiBusy.value = true
   try {
     await auth.saveCredsPatch({
       aiBaseUrl: form.aiBaseUrl.trim(),
       aiModel: form.aiModel.trim(),
       aiKey: form.aiKey.trim(),
-      asrProvider: form.asrProvider.trim(),
-      asrUrl: form.asrUrl.trim(),
       asrModel: form.asrModel.trim(),
-      asrKey: form.asrKey.trim(),
     })
     ui.toast('AI 设置已加密保存')
-    logAudit('修改设置', safeDetail('更新 AI 起名/语音识别设置（地址/模型/Key 至少一项变化）'))
+    logAudit('修改设置', safeDetail('更新 AI 起名设置（地址/模型/Key/语音模型 至少一项变化）'))
   } catch (e) {
     ui.toast((e as Error).message || '保存失败', 'error')
   } finally {
     aiBusy.value = false
-  }
-}
-
-/** 测试语音识别：用当前输入框的值发半秒静音，验证地址/模型/Key */
-async function testAsr() {
-  asrTestMsg.value = null
-  asrTesting.value = true
-  try {
-    const creds: CredFields = {
-      ...(auth.creds ?? { ossAk: '', ossSk: '', bucket: '', endpoint: '', smtpUser: '', smtpPass: '', notifyEmail: '' }),
-      aiBaseUrl: form.aiBaseUrl.trim(),
-      aiModel: form.aiModel.trim(),
-      aiKey: form.aiKey.trim(),
-      asrProvider: form.asrProvider.trim(),
-      asrUrl: form.asrUrl.trim(),
-      asrModel: form.asrModel.trim(),
-      asrKey: form.asrKey.trim(),
-    }
-    const r = await testAsrConnection(creds)
-    asrTestMsg.value = { ok: r.ok, text: r.detail }
-    logAudit('语音识别测试', safeDetail(r.detail, 320))
-  } finally {
-    asrTesting.value = false
   }
 }
 
@@ -295,11 +264,8 @@ const form = reactive<Record<keyof CredFields, string>>({
   aiBaseUrl: '',
   aiModel: '',
   aiKey: '',
-  // 语音识别（可留空：留空时按 AI 服务地址自动推导；Key 留空则复用上面的 AI Key）
-  asrProvider: '',
-  asrUrl: '',
+  // 语音识别只留一个可选的模型名，地址与 Key 都复用上面 AI 那三项
   asrModel: '',
-  asrKey: '',
 })
 
 function fillFromCreds() {
@@ -721,6 +687,24 @@ async function save() {
           </div>
         </div>
 
+        <div>
+          <label class="text-xs text-slate-500 block mb-1">
+            语音模型
+            <span class="text-slate-300">（可选：语音新建任务时用；留空按上面的服务地址自动选默认）</span>
+          </label>
+          <input
+            type="text"
+            v-model="form.asrModel"
+            name="settings_asr_model"
+            autocomplete="off"
+            placeholder="留空即可（百炼默认 qwen3-asr-flash、OpenAI 默认 whisper-1）"
+            class="w-full border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
+          />
+          <div class="text-[11px] text-slate-400 mt-1 leading-relaxed">
+            语音识别复用上面的服务地址与 Key，不单独配置；只有服务商要求特殊模型名时才需要填。
+          </div>
+        </div>
+
         <div class="flex flex-col sm:flex-row gap-2">
           <button
             type="button"
@@ -741,98 +725,6 @@ async function save() {
         </div>
         <div v-if="aiTestMsg" class="text-xs whitespace-pre-wrap" :class="aiTestMsg.ok ? 'text-green-600' : 'text-red-500'">
           {{ aiTestMsg.text }}
-        </div>
-      </div>
-    </div>
-
-    <!-- 语音识别：长按加号说一句话建任务 / 弹窗里「AI 再改改」长按说话 -->
-    <div class="mt-4 bg-white rounded-xl shadow-sm border border-slate-100 p-4">
-      <div class="flex items-center gap-2 text-sm font-semibold text-slate-800">
-        <AppIcon name="mic" :size="16" class="text-brand" />
-        语音识别
-      </div>
-      <div class="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
-        长按右下角加号说一句话，就能把话转成任务。音频由你自己的语音服务识别，直接在你的浏览器里请求，
-        不经过 MeiDay 服务器（后端看不到录音，也看不到识别结果）。留空的项会按上面的 AI 地址自动推导。
-      </div>
-      <div class="mt-3 space-y-3">
-        <div>
-          <label class="text-xs text-slate-500 block mb-1">服务商</label>
-          <select
-            v-model="form.asrProvider"
-            name="settings_asr_provider"
-            class="w-full border rounded-lg px-3 py-2 text-sm bg-white outline-none focus:ring-2 focus:ring-brand/50"
-          >
-            <option value="">自动识别（按地址判断）</option>
-            <option value="deepseek">DeepSeek（/v1/tools/asr）</option>
-            <option value="dashscope">阿里百炼（qwen3-asr-flash）</option>
-            <option value="openai">OpenAI 兼容（/audio/transcriptions）</option>
-          </select>
-          <div class="text-[11px] text-slate-400 mt-1">
-            自动识别：api.deepseek.com 走 DeepSeek；dashscope/aliyuncs 走百炼；其余按 OpenAI 兼容转写接口。
-          </div>
-        </div>
-        <div>
-          <label class="text-xs text-slate-500 block mb-1">
-            识别地址
-            <span class="text-slate-300">（留空沿用 AI 地址推导）</span>
-          </label>
-          <input
-            type="text"
-            v-model="form.asrUrl"
-            name="settings_asr_url"
-            autocomplete="off"
-            placeholder="https://api.deepseek.com（或完整接口地址）"
-            class="w-full border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
-          />
-        </div>
-        <div>
-          <label class="text-xs text-slate-500 block mb-1">
-            识别模型
-            <span class="text-slate-300">（留空按服务商默认；OpenAI 兼容类必须填）</span>
-          </label>
-          <input
-            type="text"
-            v-model="form.asrModel"
-            name="settings_asr_model"
-            autocomplete="off"
-            placeholder="qwen3-asr-flash / whisper-1 / FunAudioLLM/SenseVoiceSmall"
-            class="w-full border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
-          />
-        </div>
-        <div>
-          <label class="text-xs text-slate-500 block mb-1">
-            识别 Key
-            <span class="text-slate-300">（留空复用上面的 AI Key）</span>
-          </label>
-          <div class="flex gap-2">
-            <input
-              :type="visible.asrKey ? 'text' : 'password'"
-              v-model="form.asrKey"
-              name="settings_asr_key"
-              autocomplete="off"
-              placeholder="sk-..."
-              class="flex-1 border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
-            />
-            <button
-              type="button"
-              class="px-3 py-2 rounded-lg text-xs text-slate-500 border hover:bg-slate-50 shrink-0"
-              @click="toggle('asrKey')"
-            >
-              {{ visible.asrKey ? '隐藏' : '显示' }}
-            </button>
-          </div>
-        </div>
-        <button
-          type="button"
-          class="w-full py-2.5 rounded-lg text-sm font-medium border border-brand text-brand hover:bg-brand/5 disabled:opacity-60"
-          :disabled="asrTesting || aiBusy"
-          @click="testAsr"
-        >
-          {{ asrTesting ? '测试中…' : '测试语音识别' }}
-        </button>
-        <div v-if="asrTestMsg" class="text-xs whitespace-pre-wrap" :class="asrTestMsg.ok ? 'text-green-600' : 'text-red-500'">
-          {{ asrTestMsg.text }}
         </div>
       </div>
     </div>

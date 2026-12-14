@@ -83,11 +83,8 @@ const FIELD_ORDER: (keyof CredFields)[] = [
   'aiBaseUrl',
   'aiModel',
   'aiKey',
-  // 语音识别（同样追加在末尾：老密文字段数不足时按索引缺失回落空串，向后兼容）
-  'asrProvider',
-  'asrUrl',
+  // 语音识别只留一个「模型名」，地址与 Key 都复用上面 AI 那三项（不单独存一套凭证）
   'asrModel',
-  'asrKey',
 ]
 
 export async function encryptCreds(userKey: CryptoKey, fields: CredFields): Promise<string> {
@@ -103,5 +100,12 @@ export async function decryptCreds(userKey: CryptoKey, payload: string): Promise
     // 老版本密文字段数少于 FIELD_ORDER：缺失的尾部字段回落为空串（向后兼容的关键）
     out[k] = plains[i] ?? ''
   })
+  // 兼容「语音识别独立配置」那版密文：它按 asrProvider/asrUrl/asrModel/asrKey 四个字段追加，
+  // 与现在的单字段布局错开三位。字段数够多时，从旧位置（第 13 段，索引 12）取回真正的语音模型名，
+  // 避免把旧的服务商标识（如 "auto"）当成模型名去请求。
+  const LEGACY_EXTRA = 3
+  if (plains.length >= FIELD_ORDER.length + LEGACY_EXTRA) {
+    out.asrModel = plains[FIELD_ORDER.length + 1] ?? out.asrModel
+  }
   return out
 }
