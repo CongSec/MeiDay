@@ -6,10 +6,16 @@ from datetime import datetime, timedelta, timezone
 from ..audit import log_action
 from ..db import get_conn
 from .mailer import send_reminder_email
-from .repeat_calendar import add_days, compute_next_reminder
+from .repeat_calendar import add_days, compute_next_reminder, diff_days_key
 
 TZ = timezone(timedelta(hours=8))
 FAIL_LIMIT = 5
+
+# 启动即作废：进程启动时调用一次 expire_stale_reminders()（见 main.lifespan），
+# 把停机期间已到点、从未发出的提醒作废，不再补发欠账。
+# 之前的漏洞：_run_cycle 只跳过“提醒时间还没到”的行，没有下限，于是停服 N 天后
+# 第一轮会把欠账当待发；重复任务还按周期一天一封地爬（见 _advance_or_delete），
+# 表现为“重启后连续收到一串过期提醒邮件”。
 
 logger = logging.getLogger("meiday.reminder_worker")
 
@@ -119,6 +125,152 @@ def _advance_or_delete(conn, row: dict, rule: dict | None) -> None:
         conn.execute(
             "DELETE FROM reminders WHERE username=? AND task_id=? AND subtask_id=? AND reminder_time=?",
             (row["username"], row["task_id"], row["subtask_id"], row["reminder_time"]),
+        )
+
+
+# 启动作废时把重复提醒推进到未来：单条最多推进多少个周期。
+# 正常规则每个周期都有前进（daily 每日、weekly 每周…），停机几年也只是几百次；
+# 该上限只用于兜底异常规则（如被篡改的超大 interval），避免启动时循环失控。
+_EXPIRE_MAX_ADVANCE = 5000
+
+
+def _advance_past(conn, row, rule: dict | None, now: datetime) -> str:
+    """把「已过期」的重复提醒推进到第一个严格晚于 now 的重复日；无法推进则删除该行。
+
+    返回 "advanced"（已推进到未来）或 "deleted"（周期结束/规则损坏，提醒停止）。
+    与 _advance_or_delete 的区别：这里一次跳到未来、越过停机期间所有错过的重复日，
+    而不是一次只推进一个周期——否则停服 N 天就会按周期每分钟补发一封。
+    """
+    username, task_id = row["username"], row["task_id"]
+    subtask_id, reminder_time = row["subtask_id"], row["reminder_time"]
+    if not rule:
+        conn.execute(
+            "DELETE FROM reminders WHERE username=? AND task_id=? AND subtask_id=? AND reminder_time=?",
+            (username, task_id, subtask_id, reminder_time),
+        )
+        return "deleted"
+    cur = reminder_time
+    nxt = None
+    for _ in range(_EXPIRE_MAX_ADVANCE):
+        n2, _off = compute_next_reminder(rule, cur)
+        if not n2:
+            break
+        cur = n2
+        if _parse(cur) > now:
+            nxt = cur
+            break
+    if not nxt:
+        # 规则已结束（endAfter 已过 / dates 用尽 / 无法推进）：与 worker 正常推进一致，删除该行
+        conn.execute(
+            "DELETE FROM reminders WHERE username=? AND task_id=? AND subtask_id=? AND reminder_time=?",
+            (username, task_id, subtask_id, reminder_time),
+        )
+        return "deleted"
+    offset = diff_days_key(reminder_time[:10], nxt[:10])
+    shifted_start = add_days(row["start_time"], offset) if row["start_time"] else row["start_time"]
+    shifted_end = add_days(row["end_time"], offset) if row["end_time"] else row["end_time"]
+    rule = _prune_processed(rule, nxt[:10])
+    conn.execute(
+        "UPDATE reminders SET reminder_time=?, start_time=?, end_time=?, is_reminded=0, repeat_rule=? "
+        "WHERE username=? AND task_id=? AND subtask_id=? AND reminder_time=?",
+        (nxt, shifted_start, shifted_end, json.dumps(rule, ensure_ascii=False),
+         username, task_id, subtask_id, reminder_time),
+    )
+    return "advanced"
+
+
+def expire_stale_reminders(now: datetime | None = None) -> None:
+    """启动即作废：把停机期间已到点、尚未发出的提醒一次处理掉，不再补发。
+
+    口径（与 /api/reminders/sync 对「提醒时间已过」的处理保持一致）：
+      - 非重复提醒：直接标记 is_reminded=1（过期作废，永不补发）；
+      - 重复提醒：跳过所有已错过的重复日，推进到第一个严格晚于当前时刻的日期，
+        保持时分不变、起止时间同步顺延，周期链条不断；规则结束/损坏/无法推进则删除该行；
+      - 同时清理这些旧时间对应的发信失败进度（内存 + reminder_failures）：
+        旧时间不再有意义，避免「连续失败已停止重试」的抑制状态连累推进后的新时间。
+
+    不写 sent_reminders：这些邮件并未真的发出，记成「已发送」会污染历史
+    （worker 只依据 is_reminded 判定待发，is_reminded=1 已足够让两处都不再发信）。
+
+    说明：只处理 is_reminded=0 且 reminder_time <= now 的行；未来的提醒、已发送的行、
+    解析失败的行一律不动（解析失败的行 worker 本来就会永远跳过，发不出去）。
+    只在进程启动时调用一次；启动之后的到点提醒仍按原逻辑正常发送。
+    """
+    now = now or datetime.now(TZ)
+    expired = advanced = dropped = 0
+    notes: dict[str, list[str]] = {}
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM reminders WHERE is_reminded=0").fetchall()
+        for row in rows:
+            rt = row["reminder_time"]
+            if not rt:
+                continue
+            try:
+                due = _parse(rt)
+            except ValueError:
+                continue
+            if due > now:
+                continue
+            key = (row["username"], row["task_id"], row["subtask_id"], rt)
+            # 旧提醒时间的失败进度不再有意义（时间已作废或被推进）：内存与库一起清，
+            # 否则被抑制的旧 key 会一直留在内存里，挡住未来同名时间的提醒。
+            fail_counts.pop(key, None)
+            suppressed.discard(key)
+            conn.execute(
+                "DELETE FROM reminder_failures "
+                "WHERE username=? AND task_id=? AND subtask_id=? AND reminder_time=?",
+                key,
+            )
+            name = " ".join((row["name"] or "").split()) or row["task_id"]
+            rule = None
+            if row["repeat_rule"]:
+                try:
+                    rule = json.loads(row["repeat_rule"])
+                except Exception:
+                    rule = None
+            try:
+                if rule:
+                    if _advance_past(conn, row, rule, now) == "advanced":
+                        advanced += 1
+                        note = f"{name}@{rt}→已跳过错过的重复日"
+                    else:
+                        dropped += 1
+                        note = f"{name}@{rt}→周期已结束，提醒停止"
+                else:
+                    conn.execute(
+                        "UPDATE reminders SET is_reminded=1 "
+                        "WHERE username=? AND task_id=? AND subtask_id=? AND reminder_time=? "
+                        "AND is_reminded=0",
+                        key,
+                    )
+                    expired += 1
+                    note = f"{name}@{rt}→过期作废"
+            except Exception as exc:
+                # 脏数据兜底：宁可标记「已提醒」（不发信），也不能让启动失败，
+                # 更不能把过期提醒留在待发状态（下一轮轮询就会把它发出去）。
+                logger.warning(
+                    "启动作废提醒失败，改为标记已提醒 username=%s task_id=%s reminder_time=%s: %s",
+                    row["username"], row["task_id"], rt, exc,
+                )
+                conn.execute(
+                    "UPDATE reminders SET is_reminded=1 "
+                    "WHERE username=? AND task_id=? AND subtask_id=? AND reminder_time=? "
+                    "AND is_reminded=0",
+                    key,
+                )
+                expired += 1
+                note = f"{name}@{rt}→数据异常，已作废"
+            notes.setdefault(row["username"], []).append(note)
+    # 事务提交后再写审计日志（log_action 自己开连接，放在事务内会与写锁互等）
+    for username, items in notes.items():
+        detail = "；".join(items)
+        if len(detail) > 1500:
+            detail = detail[:1500] + f"…（共 {len(items)} 条）"
+        log_action("提醒过期", username=username, detail=detail)
+    if expired or advanced or dropped:
+        logger.info(
+            "启动清理：过期提醒作废 %d 条、重复提醒推进到未来 %d 条、周期结束删除 %d 条",
+            expired, advanced, dropped,
         )
 
 

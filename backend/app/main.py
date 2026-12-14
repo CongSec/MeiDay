@@ -24,7 +24,7 @@ from .routes import pending_tasks as pending_tasks_routes
 from .routes import quick_durations as quick_durations_routes
 from .routes import sync as sync_routes
 from .services.log_cleanup_worker import log_cleanup_worker
-from .services.reminder_worker import reminder_worker
+from .services.reminder_worker import expire_stale_reminders, reminder_worker
 
 # 默认允许本机前后端联调、Capacitor Android WebView（https://localhost）及官方网页端
 # （https://task.congsec.cn，网页端「自定义服务器」跨源调用本后端时需要）；
@@ -95,6 +95,10 @@ _SECURITY_PATHS = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    # 启动即作废：停机期间已到点的提醒不再补发（重复任务只跳过错过的日期、
+    # 推进到下一个未来日期）。必须在 worker 启动前执行，否则第一轮轮询会把欠账
+    # 当成待发提醒，出现“重启后连续收到一串过期提醒邮件”。
+    expire_stale_reminders()
     worker = asyncio.create_task(reminder_worker())
     cleanup = asyncio.create_task(log_cleanup_worker())
     yield
