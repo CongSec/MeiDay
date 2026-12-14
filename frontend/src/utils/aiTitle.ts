@@ -201,7 +201,7 @@ export interface AiTitleInput {
 }
 
 /** 请求体里的一条消息内容（OpenAI 兼容格式，支持纯文本与多段图文） */
-type ContentPart =
+export type ContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } }
 
@@ -219,6 +219,9 @@ interface ChatResult {
   elapsedMs: number
 }
 
+/** 对外暴露的对话结果别名（语音解析/改改复用同一套结构，避免重复定义） */
+export type AiChatResult = ChatResult
+
 /** 拼出完整的对话接口地址；用户把整段地址（…/chat/completions）直接粘进来时不再重复拼接 */
 function chatEndpoint(creds: CredFields): string {
   const base = aiBaseUrl(creds)
@@ -229,7 +232,16 @@ function chatEndpoint(creds: CredFields): string {
 async function chatCompletion(
   creds: CredFields,
   parts: ContentPart[],
-  opts?: { maxTokens?: number; timeoutMs?: number },
+  opts?: {
+    maxTokens?: number
+    timeoutMs?: number
+    /** 覆盖系统提示词（语音解析/改改用各自的提示词） */
+    system?: string
+    /** 覆盖模型名（留空用设置里的 AI 模型） */
+    model?: string
+    /** 采样温度（结构化输出用低温度，减少跑偏） */
+    temperature?: number
+  },
 ): Promise<ChatResult> {
   const url = chatEndpoint(creds)
   const startedAt = Date.now()
@@ -251,12 +263,12 @@ async function chatCompletion(
         Authorization: `Bearer ${(creds.aiKey ?? '').trim()}`,
       },
       body: JSON.stringify({
-        model: aiModelName(creds),
+        model: (opts?.model ?? '').trim() || aiModelName(creds),
         messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'system', content: opts?.system ?? SYSTEM_PROMPT },
           { role: 'user', content: parts },
         ],
-        temperature: 0.3,
+        temperature: opts?.temperature ?? 0.3,
         max_tokens: opts?.maxTokens ?? DEFAULT_MAX_TOKENS,
         stream: false,
       }),
@@ -331,10 +343,14 @@ export interface AiTitleOutcome {
 /** 用描述 + 图片生成一个任务名；素材全空时返回空名字（调用方据此不建名）。
  *
  *  失败时抛 AiTitleError，并把「已经花掉的 token / 耗时」挂在错误对象上——
- *  因为失败也可能已经真实计费（例如模型思考完却吐了空正文）。 */
+ *  因为失败也可能已经真实计费（例如模型思考完却吐了空正文）。
+ *
+ *  opts.system 可覆盖系统提示词：语音新建要的是「能短就短」的短名（「吃饭」两个字就够），
+ *  而列表里的自动起名沿用默认那份「6~10 个汉字」的提示词，两边互不影响。 */
 export async function generateTaskTitle(
   creds: CredFields,
   input: AiTitleInput,
+  opts?: { system?: string },
 ): Promise<AiTitleOutcome> {
   const description = (input.description ?? '').trim().slice(0, MAX_DESC_CHARS)
   const images = input.imageDataUrls.slice(0, MAX_IMAGES)
@@ -371,7 +387,7 @@ export async function generateTaskTitle(
   // 记录单次调用的用量，并在出错时把「已花掉的部分」合并进异常，保证日志不丢账
   const runOnce = async (maxTokens: number): Promise<ChatResult> => {
     try {
-      const result = await chatCompletion(creds, parts, { maxTokens, timeoutMs })
+      const result = await chatCompletion(creds, parts, { maxTokens, timeoutMs, system: opts?.system })
       calls += 1
       usage = mergeAiUsage(usage, result.usage)
       return result
@@ -416,6 +432,29 @@ export async function generateTaskTitle(
     calls,
     finishReason: result.finishReason,
   }
+}
+
+/** 兼容不同平台的「纯文本对话」入口：语音解析、AI 再改改都用它，
+ *  免得再去复制一份请求拼装与错误分类逻辑。 */
+export interface AiChatOptions {
+  system?: string
+  parts: ContentPart[]
+  model?: string
+  maxTokens?: number
+  temperature?: number
+  timeoutMs?: number
+}
+
+/** 发一次纯文本/多段内容的对话请求；失败抛 AiTitleError（上层按 kind 给出人话提示） */
+export async function aiChat(creds: CredFields, opts: AiChatOptions): Promise<AiChatResult> {
+  if (!isAiConfigured(creds)) throw new AiTitleError('未配置 AI Key', 'auth')
+  return chatCompletion(creds, opts.parts, {
+    maxTokens: opts.maxTokens,
+    timeoutMs: opts.timeoutMs,
+    system: opts.system,
+    model: opts.model,
+    temperature: opts.temperature,
+  })
 }
 
 /** 「测试连接」的结果：ok + 展示文案 + 可供日志使用的用量信息 */

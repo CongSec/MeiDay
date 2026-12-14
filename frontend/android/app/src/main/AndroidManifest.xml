@@ -3,6 +3,12 @@
     <!-- 今日任务常驻通知 / 桌面小组件 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 语音新建：长按加号说一句话（录音只在设备本地做，音频直接发给用户自己的语音服务） -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 必须有这一条：Capacitor 的 BridgeWebChromeClient 在处理 WebView 的 AUDIO_CAPTURE 请求时，
+         会同时申请 MODIFY_AUDIO_SETTINGS 与 RECORD_AUDIO；只要其中任意一个返回 false 就整体拒绝，
+         表现就是「系统里已经允许了麦克风，网页里仍然报没权限」。该权限是 normal 级，安装即授予。 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
     <application
         android:allowBackup="true"

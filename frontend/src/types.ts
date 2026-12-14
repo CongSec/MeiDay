@@ -202,6 +202,53 @@ export interface CredFields {
   aiModel?: string
   /** AI 自动起名：API Key（浏览器直接调用大模型用，服务端拿不到明文） */
   aiKey?: string
+  /** 语音识别：服务商预设（auto=按地址自动判别 / deepseek / dashscope / openai）。
+   *  留空按 auto 处理。与上面的 aiBaseUrl 各自独立：语音和起名可以用不同的服务商。 */
+  asrProvider?: string
+  /** 语音识别：接口地址（留空按 AI 服务地址与服务商自动推导） */
+  asrUrl?: string
+  /** 语音识别：模型名（留空按服务商默认） */
+  asrModel?: string
+  /** 语音识别：API Key（留空复用上面的 AI Key） */
+  asrKey?: string
+}
+
+/** 语音识别服务商：auto=按接口地址自动判别 */
+export type AsrProvider = 'auto' | 'deepseek' | 'dashscope' | 'openai'
+
+/** 语音接口的三种请求形状（不同服务商只是这三种的组合）：
+ *  - deepseek：POST {base}/v1/tools/asr，multipart 里塞 file
+ *  - dashscope：POST {base}/chat/completions，消息内容里放 input_audio 的 base64 Data URI
+ *  - openai：POST {base}/audio/transcriptions，multipart 里塞 file + model */
+export type AsrShape = 'deepseek' | 'dashscope' | 'openai'
+
+/** 重复规则的「草稿」形态（与 RepeatRule 同构，但没有 start 相位锚点：
+ *  锚点由前端按“第一次出现的日期”统一计算，避免让模型算日期） */
+export interface RepeatDraft {
+  type: RepeatType
+  interval: number
+  weekdays?: number[]
+  monthDay?: number
+  yearMonth?: number
+  dates?: string[]
+}
+
+/** 语音解析出来的任务草稿：全部是「表单本地值」（datetime-local 字符串），
+ *  空字符串/undefined 表示「用户没提到、不要填」。 */
+export interface TaskDraft {
+  name?: string
+  description?: string
+  /** 开始时间：YYYY-MM-DDTHH:MM */
+  start?: string
+  /** 截止时间：YYYY-MM-DDTHH:MM（只在语义里明确有结束点时才填） */
+  end?: string
+  /** 提醒时间：重复任务只用 HH:MM；普通任务用 YYYY-MM-DDTHH:MM */
+  reminder?: string
+  repeat?: RepeatDraft | null
+  /** 命中的项目 id（只会在现有项目里挑；挑不出来为 undefined，交给弹窗默认值） */
+  projectId?: string
+  /** 最初的识别原文（供「AI 再改改」作为上下文；不写进任务） */
+  transcript?: string
 }
 
 /** 重复任务的“后备模板”：完成后不立刻生成下一次，而是先把下一次出现存成模板，

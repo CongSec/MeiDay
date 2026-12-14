@@ -15,9 +15,11 @@ import CloudStatus from '@/components/CloudStatus.vue'
 import { dateKeyOf, nowIso, toLocalInput, addMonthsKey } from '@/utils/time'
 import { collectFutureVisibleTasks, isTaskVisibleToday } from '@/utils/todayFilter'
 import { compareAutoTasks } from '@/utils/task'
-import type { Subtask, Task } from '@/types'
+import type { Subtask, Task, TaskDraft } from '@/types'
 import { useNow } from '@/composables/useNow'
 import { taskCompleteFeedback, vibrateSubtaskComplete } from '@/utils/taskFeedback'
+import { startVoiceCapture } from '@/composables/useVoiceInput'
+import { parseTaskFromSpeech } from '@/utils/aiTaskParse'
 
 const auth = useAuthStore()
 const projects = useProjectsStore()
@@ -31,6 +33,8 @@ const editingSubtask = ref<Subtask | null>(null)
 const subtaskParent = ref<Task | null>(null)
 const deleteTarget = ref<Task | null>(null)
 const defaultStart = ref('')
+/** 语音新建时的预填草稿（普通新建为 null） */
+const defaultDraft = ref<TaskDraft | null>(null)
 /** 正在编辑的重复模板对应的 master id（非模板编辑为 null） */
 const templateMasterId = ref<string | null>(null)
 /** 从「未来任务」卡打开编辑时记住对应那一天：存入时间胶囊只删除该天，不碰其它未来日 */
@@ -38,7 +42,7 @@ const editFutureDate = ref<string | null>(null)
 
 /** 手机端头部「新建任务」由本页注册（随路由切换） */
 const mobileActions = inject<
-  { newTask: (() => void) | null; title: string } | null
+  { newTask: (() => void) | null; voiceNewTask: (() => void) | null; title: string } | null
 >('mobile-actions', null)
 
 const MOBILE_TITLE = '今日任务'
@@ -46,6 +50,7 @@ onMounted(async () => {
   document.addEventListener('pointerdown', onDocPointerdown)
   if (mobileActions) {
     mobileActions.newTask = () => openNew()
+    mobileActions.voiceNewTask = () => void openVoiceNew()
     mobileActions.title = MOBILE_TITLE
   }
   if (!projects.loaded) await projects.load()
@@ -71,6 +76,7 @@ onUnmounted(() => {
   cancelSubtaskDrop()
   if (mobileActions) {
     mobileActions.newTask = null
+    mobileActions.voiceNewTask = null
     if (mobileActions.title === MOBILE_TITLE) mobileActions.title = ''
   }
 })
@@ -235,12 +241,55 @@ async function openNew() {
   subtaskParent.value = null
   editingSubtask.value = null
   defaultStart.value = toLocalInput(nowIso())
+  defaultDraft.value = null
   modalOpen.value = true
   try {
     await projects.ensureLoaded()
   } catch (e) {
     ui.toast((e as Error).message || '项目加载失败，请检查网络或 OSS 配置', 'error')
   }
+}
+
+/** 语音新建：长按加号唤起；今日页的默认开始时间是“今天当前时刻”。
+ *  识别或解析失败都不丢用户的话——原话会落到描述里，弹窗照常打开。 */
+async function openVoiceNew() {
+  if (!auth.creds) {
+    ui.toast('还没有可用的凭证，请先在设置页完成配置', 'error')
+    return
+  }
+  const creds = auth.creds
+  try {
+    await projects.ensureLoaded()
+  } catch {
+    /* 项目没加载出来也能建，只是分类会落到默认 */
+  }
+  const r = await startVoiceCapture(async (text) => {
+    let draft: TaskDraft
+    try {
+      draft = await parseTaskFromSpeech(creds, text, {
+        page: 'today',
+        projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
+      })
+    } catch (e) {
+      // 解析失败：保留原话，别让用户白说一遍
+      draft = { description: text, transcript: text }
+      ui.toast((e as Error)?.message || '智能解析失败，原话已保留在描述里', 'error')
+    }
+    openNewWithDraft(draft)
+  })
+  // 录音/识别本身失败：退回普通新建，保证用户不会卡在一个没反应的界面
+  if (!r.ok && r.reason && r.reason !== '已取消' && !modalOpen.value) void openNew()
+}
+
+/** 用草稿打开新建弹窗（不再重置草稿，供语音路径复用） */
+function openNewWithDraft(draft: TaskDraft) {
+  editing.value = null
+  templateMasterId.value = null
+  subtaskParent.value = null
+  editingSubtask.value = null
+  defaultStart.value = toLocalInput(nowIso())
+  defaultDraft.value = draft
+  modalOpen.value = true
 }
 
 /** 查找某 id 对应的重复模板 master（repeats 中 template.id 匹配，墓碑除外）；非模板返回 undefined */
@@ -255,6 +304,8 @@ function findMasterByTemplateId(taskId: string) {
 function openEdit(task: Task, futureDate?: string | null) {
   templateMasterId.value = findMasterByTemplateId(task.id)?.id ?? null
   editing.value = task
+  // 编辑不继承上一次语音新建的草稿
+  defaultDraft.value = null
   // 未来任务卡：记住对应那一天，供「存入时间胶囊」单日删除（只删该天）
   editFutureDate.value = futureDate ?? null
   // 主任务编辑：退出子任务模式，避免弹窗复用上次编辑的子任务内容
@@ -481,6 +532,7 @@ async function confirmDelete() {
         v-model:open="modalOpen"
         :task="editing"
         :initial-start="defaultStart"
+        :initial-draft="defaultDraft"
         :subtask-mode="!!subtaskParent"
         :subtask="editingSubtask"
         :parent-task="subtaskParent"

@@ -15,10 +15,12 @@ import { saveBlobToDevice } from '@/utils/saveBlob'
 import { ensureLegalCalendar } from '@/utils/legalWorkday'
 import { currentOrNextOccurrence, firstOccurrenceDate, isNewStyleRepeat, isRepeatDay, repeatShapeEquals } from '@/utils/repeat'
 import { REPEAT_TYPES } from '@/types'
-import type { AttachmentMeta, RepeatRule, RepeatType, Subtask, Task } from '@/types'
+import type { AttachmentMeta, RepeatRule, RepeatType, Subtask, Task, TaskDraft } from '@/types'
 import AppIcon from '@/components/AppIcon.vue'
 import { isAiConfigured } from '@/utils/aiTitle'
 import { getAiEnabledCache, scheduleTitleNaming } from '@/utils/aiNaming'
+import { refineTaskDraft, type SpeechContext } from '@/utils/aiTaskParse'
+import { startVoiceCapture } from '@/composables/useVoiceInput'
 
 const props = defineProps<{
   open: boolean
@@ -36,6 +38,9 @@ const props = defineProps<{
   capsuleEdit?: boolean
   /** 日历图里点击待办小块：把「存入时间胶囊」按钮换成「完成该任务」 */
   calendarComplete?: boolean
+  /** 语音新建时预填的草稿（名称/描述/开始/截止/提醒/重复/项目 + 最初识别原文）；
+   *  只在「新建主任务」时生效，编辑已有任务/子任务/胶囊编辑一律忽略 */
+  initialDraft?: TaskDraft | null
 }>()
 const emit = defineEmits<{
   'update:open': [boolean]
@@ -240,10 +245,15 @@ watch(
     capsuleSubEditIndex.value = null
     savedFlag.value = false
     previewMeta.value = null
+    // 语音新建的预填草稿：在上面那套默认值之后覆盖（草稿里空着的字段保持默认，
+    // 例如项目页新建时开始时间仍为空、今日页仍默认当前时刻）
+    const draft = isSub ? null : props.task ? null : props.initialDraft
+    if (draft) applyDraftToForm(draft)
     void nextTick(autoResizeDescription)
-    // 新建任务/子任务：光标默认聚焦到名称输入框；编辑已有任务时不自动聚焦
+    // 新建任务/子任务：光标默认聚焦到名称输入框；编辑已有任务时不自动聚焦。
+    // 语音预填的草稿不再自动聚焦——用户刚说完话，立刻弹起手机键盘会挡住刚填好的内容。
     const isCreating = isSub ? !s : !t
-    if (isCreating) void nextTick(() => nameInputRef.value?.focus())
+    if (isCreating && !draft) void nextTick(() => nameInputRef.value?.focus())
     // App 端：检测相册最近新增图片（截图/照片），新建/编辑任务、新建子任务都会提示
     void offerRecentImages()
   },
@@ -304,6 +314,172 @@ function cleanupNewUploads() {
       totalSize: newOnes.reduce((s, a) => s + (a.size || 0), 0),
       files: newOnes.map((a) => ({ name: a.name, taskName: '' })),
     })
+  }
+}
+
+/** 把语音草稿铺进表单：只覆盖草稿里明确给了的字段，其余保持上面的默认值。
+ *  重复规则要先铺（提醒输入框的类型/时分截断依赖 repeatEnabled），提醒最后铺。 */
+function applyDraftToForm(d: TaskDraft): void {
+  if (d.name !== undefined) name.value = d.name
+  if (d.description !== undefined) description.value = d.description
+  if (d.start !== undefined) start.value = d.start
+  if (d.end !== undefined) end.value = d.end
+
+  const r = d.repeat ?? null
+  repeatEnabled.value = !!r
+  if (r) {
+    repeatType.value = r.type
+    repeatInterval.value = Math.max(1, r.interval || 1)
+    repeatWeekdays.value = r.weekdays ? [...r.weekdays] : []
+    repeatMonthDay.value =
+      r.monthDay ?? (d.start ? new Date(d.start).getDate() : 1)
+    // 草稿给了明确的「几号」就是用户意图，打个 touched 标记，
+    // 否则 repeatType 的 watcher 会用开始日把 5 号覆盖成当天
+    monthDayTouched.value = r.monthDay !== undefined
+    repeatYearMonth.value =
+      r.yearMonth ?? (d.start ? new Date(d.start).getMonth() + 1 : new Date().getMonth() + 1)
+    yearMonthTouched.value = r.yearMonth !== undefined
+    repeatDates.value = r.dates ? [...r.dates].sort() : []
+  }
+
+  if (d.projectId && projectOptions.value.some((p) => p.id === d.projectId)) {
+    projectId.value = d.projectId
+  }
+  if (d.reminder !== undefined) {
+    // 重复任务的提醒只有时分；普通任务是完整日期时间
+    reminder.value = d.reminder && d.reminder.length > 5 && isNewStyleRepeatTask.value
+      ? d.reminder.slice(11, 16)
+      : d.reminder
+  }
+}
+
+/** 把当前表单读成一份草稿：给「AI 再改改」作为重排基准 */
+function draftFromForm(): TaskDraft {
+  const r: RepeatRule | null = repeatEnabled.value
+    ? {
+        type: repeatType.value,
+        interval: Math.max(1, repeatInterval.value || 1),
+        weekdays: repeatType.value === 'weekly' ? [...repeatWeekdays.value] : undefined,
+        monthDay:
+          repeatType.value === 'monthly' || repeatType.value === 'yearly'
+            ? Math.max(1, repeatMonthDay.value || 1)
+            : undefined,
+        yearMonth: repeatType.value === 'yearly' ? Math.max(1, repeatYearMonth.value || 1) : undefined,
+        dates: repeatType.value === 'dates' ? [...repeatDates.value].sort() : undefined,
+      }
+    : null
+  const reminderValue = reminder.value
+    ? isNewStyleRepeatTask.value && reminder.value.length > 5
+      ? reminder.value.slice(11, 16)
+      : reminder.value
+    : ''
+  return {
+    name: name.value.trim(),
+    description: description.value,
+    start: start.value,
+    end: end.value,
+    reminder: reminderValue,
+    repeat: r
+      ? {
+          type: r.type,
+          interval: r.interval,
+          weekdays: r.weekdays,
+          monthDay: r.monthDay,
+          yearMonth: r.yearMonth,
+          dates: r.dates,
+        }
+      : null,
+    projectId: projectId.value || undefined,
+    transcript: props.initialDraft?.transcript,
+  }
+}
+
+/** ---- AI 再改改 ----
+ * 短按：按当前已填内容 + 最初原话，让模型重排一版（以当前表单为基准，不推翻用户填的内容）
+ * 长按：先说一句修改意见，再按那句话改
+ * 两条路径都不自动保存，只是把表单刷新成新一版。 */
+const refining = ref(false)
+/** 是否展示「AI 再改改」（子任务、胶囊编辑没有这个入口） */
+const canRefine = computed(() => !props.subtaskMode && !props.capsuleEdit)
+const REFINE_LONG_PRESS_MS = 450
+let refineHoldTimer: number | undefined
+let refineLongFired = false
+
+function clearRefineHold(): void {
+  if (refineHoldTimer !== undefined) {
+    window.clearTimeout(refineHoldTimer)
+    refineHoldTimer = undefined
+  }
+}
+
+function onRefinePointerDown(e: PointerEvent): void {
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  if (refining.value || saving.value) return
+  refineLongFired = false
+  clearRefineHold()
+  refineHoldTimer = window.setTimeout(() => {
+    refineHoldTimer = undefined
+    refineLongFired = true
+    refineByVoice()
+  }, REFINE_LONG_PRESS_MS)
+}
+
+function onRefinePointerUp(): void {
+  clearRefineHold()
+}
+
+function onRefinePointerCancel(): void {
+  clearRefineHold()
+  refineLongFired = false
+}
+
+function onRefineClick(): void {
+  // 长按已经走了语音，这一次 click 不再触发“一键重排”
+  if (refineLongFired) {
+    refineLongFired = false
+    return
+  }
+  void runRefine('')
+}
+
+/** 长按：继续语音识别，把这句话当成修改意见 */
+async function refineByVoice(): Promise<void> {
+  await startVoiceCapture(async (text) => {
+    await runRefine(text)
+  })
+}
+
+/** 跑一次重排/改改（instruction 为空 = 纯重排） */
+async function runRefine(instruction: string): Promise<void> {
+  if (refining.value) return
+  const creds = auth.creds
+  if (!creds || !isAiConfigured(creds)) {
+    ui.toast('AI 还没配置：请先在设置页填 AI 地址与 API Key', 'error')
+    return
+  }
+  refining.value = true
+  err.value = ''
+  try {
+    const base = draftFromForm()
+    const ctx: SpeechContext = {
+      page: 'project', // 再改改时以当前表单为准，不额外给“今天”的默认值
+      projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
+      projectName: projects.projects.find((p) => p.id === projectId.value)?.name,
+      transcript: props.initialDraft?.transcript,
+      base,
+    }
+    const next = await refineTaskDraft(creds, base, ctx, instruction)
+    applyDraftToForm(next)
+    ui.toast(
+      instruction ? '已按你说的改好了，检查一下再保存' : '已按当前内容重排一版，检查一下再保存',
+    )
+  } catch (e) {
+    const msg = (e as Error)?.message || 'AI 改改失败，稍后再试'
+    err.value = msg
+    ui.toast(msg, 'error')
+  } finally {
+    refining.value = false
+    clearRefineHold()
   }
 }
 
@@ -891,8 +1067,28 @@ onUnmounted(() => {
       @dragleave="onDragLeave"
       @drop.prevent="onDropFiles"
     >
-      <div class="text-base font-semibold">
-        {{ modalTitle }}
+      <div class="flex items-center justify-between gap-2">
+        <div class="text-base font-semibold min-w-0 truncate">
+          {{ modalTitle }}
+        </div>
+        <!-- AI 再改改：短按=按当前已填内容重排一版；长按=继续说一句修改意见 -->
+        <button
+          v-if="canRefine"
+          type="button"
+          class="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs border border-brand/40 text-brand hover:bg-brand/5 btn-press select-none disabled:opacity-60"
+          :disabled="refining || saving"
+          title="短按：按当前内容让 AI 重排；长按：说完再让 AI 按你的话改"
+          @pointerdown="onRefinePointerDown"
+          @pointerup="onRefinePointerUp"
+          @pointerleave="onRefinePointerUp"
+          @pointercancel="onRefinePointerCancel"
+          @click="onRefineClick"
+          @contextmenu.prevent
+        >
+          <AppIcon name="sparkle" :size="13" />
+          <span>{{ refining ? '改改中…' : 'AI 再改改' }}</span>
+          <AppIcon name="mic" :size="12" class="opacity-50" />
+        </button>
       </div>
       <form class="mt-3 space-y-2.5" @submit.prevent="submit">
         <div>

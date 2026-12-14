@@ -83,6 +83,11 @@ const FIELD_ORDER: (keyof CredFields)[] = [
   'aiBaseUrl',
   'aiModel',
   'aiKey',
+  // 语音识别（同样追加在末尾：老密文字段数不足时按索引缺失回落空串，向后兼容）
+  'asrProvider',
+  'asrUrl',
+  'asrModel',
+  'asrKey',
 ]
 
 export async function encryptCreds(userKey: CryptoKey, fields: CredFields): Promise<string> {

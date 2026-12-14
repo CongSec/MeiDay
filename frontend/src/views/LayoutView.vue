@@ -17,6 +17,7 @@ import { startSyncPoll, stopSyncPoll } from '@/composables/useSyncPoll'
 import { ensureLegalCalendar } from '@/utils/legalWorkday'
 import { api, type AnnouncementItem } from '@/api/client'
 import AnnouncementModal from '@/components/AnnouncementModal.vue'
+import VoiceCaptureOverlay from '@/components/VoiceCaptureOverlay.vue'
 import type { Task } from '@/types'
 
 const auth = useAuthStore()
@@ -43,6 +44,8 @@ function retryOss() {
 /** 手机端头部「新建任务/导入」动作：由当前子视图（今日/项目）注册；设置/回收站等页不显示 */
 const mobileActions = reactive({
   newTask: null as (() => void) | null,
+  /** 长按加号：语音新建（同样由今日/项目视图注册，上下文不同决定默认时间） */
+  voiceNewTask: null as (() => void) | null,
   /** 手机端头部标题：当前视图/项目名称（替代固定的 MeiDay 图标与名称） */
   title: '',
 })
@@ -380,6 +383,51 @@ async function onImported(list: Task[]) {
   const ok = await tasks.bulkAddConfirmed(list)
   if (ok) ui.toast(`已导入 ${list.length} 个任务${subCount ? `（含 ${subCount} 个子任务）` : ''}`)
 }
+
+/** ---- 右下角悬浮加号：短按=普通新建，长按=语音新建 ----
+ * 长按判定放在 pointerdown 计时器里，短按仍走原来的 click；
+ * 长按触发后这一次 click 会被丢弃，避免“录音刚开始又弹了个空弹窗”。 */
+const FAB_LONG_PRESS_MS = 450
+let fabHoldTimer: number | undefined
+let fabLongFired = false
+
+function clearFabHold() {
+  if (fabHoldTimer !== undefined) {
+    window.clearTimeout(fabHoldTimer)
+    fabHoldTimer = undefined
+  }
+}
+
+function onFabPointerDown(e: PointerEvent) {
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  fabLongFired = false
+  clearFabHold()
+  fabHoldTimer = window.setTimeout(() => {
+    fabHoldTimer = undefined
+    // 当前页面没注册语音入口（比如设置页）就什么都不做，别误触发
+    if (!mobileActions.voiceNewTask) return
+    fabLongFired = true
+    try {
+      navigator.vibrate?.(15)
+    } catch {
+      /* 不支持振动的环境忽略 */
+    }
+    mobileActions.voiceNewTask()
+  }, FAB_LONG_PRESS_MS)
+}
+
+function onFabPointerUp() {
+  clearFabHold()
+}
+
+function onFabClick() {
+  // 长按已经进了语音，这次 click 不算“新建”
+  if (fabLongFired) {
+    fabLongFired = false
+    return
+  }
+  mobileActions.newTask?.()
+}
 </script>
 
 <template>
@@ -506,15 +554,22 @@ async function onImported(list: Task[]) {
         </div>
       </div>
     </div>
-    <!-- 右下角圆形「新建任务」悬浮按钮（今日/项目视图注册后显示） -->
+    <!-- 右下角圆形「新建任务」悬浮按钮（今日/项目视图注册后显示）：短按新建，长按语音新建 -->
     <button
       v-if="mobileActions.newTask"
       class="fixed bottom-6 right-6 z-40 h-14 w-14 rounded-full bg-brand text-white shadow-fab flex items-center justify-center btn-press hover:bg-brand-dark animate-fab-in"
-      title="新建任务"
-      @click="mobileActions.newTask?.()"
+      title="短按新建任务；长按说一句话智能新建"
+      @pointerdown="onFabPointerDown"
+      @pointerup="onFabPointerUp"
+      @pointerleave="onFabPointerUp"
+      @pointercancel="onFabPointerUp"
+      @click="onFabClick"
+      @contextmenu.prevent
     >
       <AppIcon name="plus" :size="26" :stroke-width="2" />
     </button>
+    <!-- 语音输入浮层：录音/识别/整理三态（全站唯一，状态在 useVoiceInput 里） -->
+    <VoiceCaptureOverlay />
     <!-- Toast 已移至 App.vue 全局渲染 -->
     <UploadIndicator />
   </div>

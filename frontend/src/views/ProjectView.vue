@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { VueDraggable } from 'vue-draggable-plus'
 import { getDragOptions, setDragging, beginSubtaskDrop, updateSubtaskDrop, endSubtaskDrop, cancelSubtaskDrop } from '@/utils/drag'
 import { useProjectsStore } from '@/stores/projects'
+import { useAuthStore } from '@/stores/auth'
 import { useTasksStore } from '@/stores/tasks'
 import { useUiStore } from '@/stores/ui'
 import { useNow } from '@/composables/useNow'
@@ -12,15 +13,18 @@ import TaskModal from '@/components/TaskModal.vue'
 import ProjectModal from '@/components/ProjectModal.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { addMonthsKey } from '@/utils/time'
+import { startVoiceCapture } from '@/composables/useVoiceInput'
+import { parseTaskFromSpeech } from '@/utils/aiTaskParse'
 import { collectFutureVisibleTasks, isProjectTaskActiveToday } from '@/utils/todayFilter'
 import AppIcon from '@/components/AppIcon.vue'
 import CloudStatus from '@/components/CloudStatus.vue'
-import type { Subtask, Task } from '@/types'
+import type { Subtask, Task, TaskDraft } from '@/types'
 import { taskCompleteFeedback, vibrateSubtaskComplete } from '@/utils/taskFeedback'
 
 const route = useRoute()
 const router = useRouter()
 const projects = useProjectsStore()
+const auth = useAuthStore()
 const tasks = useTasksStore()
 const ui = useUiStore()
 
@@ -31,6 +35,8 @@ const editingSubtask = ref<Subtask | null>(null)
 const subtaskParent = ref<Task | null>(null)
 const deleteTarget = ref<Task | null>(null)
 const trashProjectOpen = ref(false)
+/** 语音新建时的预填草稿（普通新建为 null） */
+const defaultDraft = ref<TaskDraft | null>(null)
 
 const projectId = computed(() => String(route.params.id))
 const project = computed(() => projects.byId(projectId.value))
@@ -173,13 +179,14 @@ function onDragEnd() {
 
 /** 手机端头部「新建任务」由本页注册（随路由切换） */
 const mobileActions = inject<
-  { newTask: (() => void) | null; title: string } | null
+  { newTask: (() => void) | null; voiceNewTask: (() => void) | null; title: string } | null
 >('mobile-actions', null)
 
 onMounted(async () => {
   document.addEventListener('pointerdown', onDocPointerdown)
   if (mobileActions) {
     mobileActions.newTask = () => openNew()
+    mobileActions.voiceNewTask = () => void openVoiceNew()
   }
   if (!projects.loaded) await projects.load()
   tasks.pinViewProject(projectId.value)
@@ -192,6 +199,7 @@ onUnmounted(() => {
   tasks.unpinViewProject(projectId.value)
   if (mobileActions) {
     mobileActions.newTask = null
+    mobileActions.voiceNewTask = null
     if (mobileActions.title === mobileTitle) mobileActions.title = ''
   }
 })
@@ -219,6 +227,7 @@ async function openNew() {
   editing.value = null
   subtaskParent.value = null
   editingSubtask.value = null
+  defaultDraft.value = null
   taskModalOpen.value = true
   try {
     await projects.ensureLoaded()
@@ -227,10 +236,53 @@ async function openNew() {
   }
 }
 
+/** 语音新建：项目页的默认开始时间留空（任务归到项目，不自动落到今天）。
+ *  识别/解析失败时保留原话到描述，弹窗照常打开。 */
+async function openVoiceNew() {
+  const creds = auth.creds
+  if (!creds) {
+    ui.toast('还没有可用的凭证，请先在设置页完成配置', 'error')
+    return
+  }
+  try {
+    await projects.ensureLoaded()
+  } catch {
+    /* 项目加载失败也能建，只是分类落到默认 */
+  }
+  const r = await startVoiceCapture(async (text) => {
+    let draft: TaskDraft
+    try {
+      draft = await parseTaskFromSpeech(creds, text, {
+        page: 'project',
+        projectName: project.value?.name,
+        projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
+      })
+      // 项目页兜底：模型没挑出项目时，落到当前项目（而不是列表第一个）
+      if (!draft.projectId && project.value) draft.projectId = project.value.id
+    } catch (e) {
+      draft = { description: text, transcript: text, projectId: project.value?.id }
+      ui.toast((e as Error)?.message || '智能解析失败，原话已保留在描述里', 'error')
+    }
+    openNewWithDraft(draft)
+  })
+  if (!r.ok && r.reason && r.reason !== '已取消' && !taskModalOpen.value) void openNew()
+}
+
+/** 用草稿打开新建弹窗 */
+function openNewWithDraft(draft: TaskDraft) {
+  editing.value = null
+  subtaskParent.value = null
+  editingSubtask.value = null
+  defaultDraft.value = draft
+  taskModalOpen.value = true
+}
+
 function openEdit(task: Task) {
   // 统一「编辑任务」后的重复模板同步（与今日任务页同一套逻辑）：定位既有模板走模板编辑流程
   templateMasterId.value = findMasterByTemplateId(task.id)?.id ?? null
   editing.value = task
+  // 编辑不继承上一次语音新建的草稿
+  defaultDraft.value = null
   // 主任务编辑：退出子任务模式，避免弹窗复用上次编辑的子任务内容
   subtaskParent.value = null
   editingSubtask.value = null
@@ -511,6 +563,7 @@ async function confirmDelete() {
       v-model:open="taskModalOpen"
       :project-id="projectId"
       :task="editing"
+      :initial-draft="defaultDraft"
       :subtask-mode="!!subtaskParent"
       :subtask="editingSubtask"
       :parent-task="subtaskParent"

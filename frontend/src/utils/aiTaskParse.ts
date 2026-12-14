@@ -1,0 +1,432 @@
+/**
+ * 「一句话 → 任务字段」的解析层。
+ *
+ * 分工原则：**时间判断交给模型，客户端只做格式校验与自相矛盾拦截**。
+ *  - 模型拿得到「现在几点、今天周几」，让它直接输出「算好的本地完整时间」，
+ *    比让客户端拿着一堆“时段词表 + 12 小时制假设”去猜更自然，也不会出现
+ *    「下午 3 点说 8 点，被写成今早 8 点」这种明显不聪明的结果；
+ *  - 客户端不再写死任何「几点算早上/晚上」的规则，只负责：
+ *    校验时间格式合法、截止不早于开始、提醒不越过截止，以及把用户没说的字段留空。
+ *
+ * 产品规则（这些是业务约定，不是时间猜测，仍然在客户端兜底）：
+ *  - 用户没说截止 → 截止留空（只有明确「到 X 号 / 截止 / 之前」才填）
+ *  - 重复任务没说时刻 → 开始/截止/提醒都留空（只留重复规则）
+ *  - 什么都没说 → 今日页开始=今天当前时刻；项目页开始留空
+ *  - 提醒 = 用户说的那个时刻（说了提前 N 分钟就往前推 N）
+ */
+
+import type { CredFields, Project, RepeatDraft, RepeatType, TaskDraft } from '@/types'
+import { aiChat, AiTitleError, cleanAiTitle, generateTaskTitle, isAiConfigured } from './aiTitle'
+import { dateKeyOf, nowIso, todayKey } from './time'
+
+/** 提示词里描述任务发生页面的上下文 */
+export interface SpeechContext {
+  /** today=今日任务页；project=某个项目页 */
+  page: 'today' | 'project'
+  /** 项目页时为当前项目名（只用于给模型参考，不强制把任务分到它） */
+  projectName?: string
+  /** 现有项目列表（含 id 与名称），模型只能从这里挑 */
+  projects: Pick<Project, 'id' | 'name'>[]
+  /** 今天的日期键 YYYY-MM-DD（默认取本机） */
+  today?: string
+  /** 当前时刻 HH:MM（默认取本机） */
+  nowClock?: string
+  /** 最初的识别原文（再改改时作为上下文；新建时由调用方传入） */
+  transcript?: string
+  /** 再改改时的当前表单内容（作为重排基准） */
+  base?: TaskDraft
+}
+
+const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+
+/** 名称长度上限：与现有 AI 起名规则一致 */
+const NAME_MAX_CHARS = 12
+/** 描述长度上限：与 TaskModal 的 textarea maxlength 一致 */
+const DESC_MAX_CHARS = 5000
+
+/** 从模型输出里抠 JSON：兼容 ```json 围栏、前后废话、以及只给一段对象的情况 */
+export function extractJson(text: string): unknown {
+  const raw = (text ?? '').trim()
+  if (!raw) return null
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  const body = fenced ? fenced[1] : raw
+  const start = body.indexOf('{')
+  const end = body.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try {
+      return JSON.parse(body.slice(start, end + 1))
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+/** 字符串字段：非字符串/纯空白 → null（区分「没给」与「给了空串」由调用方处理） */
+function asString(v: unknown): string | null {
+  if (typeof v !== 'string') return null
+  return v.trim()
+}
+
+/** 校验并归一「本地日期时间」：接受 2026-12-14T20:00 / 带秒 / 用空格分隔，
+ *  日期不合法（如 2 月 30 日）返回 null。 */
+function asLocalDateTime(v: unknown): string | null {
+  const s = asString(v)
+  if (!s) return null
+  const m = s.replace(/\s+/g, 'T').match(/^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{1,2}):(\d{2})(?::\d{2})?/)
+  if (!m) return null
+  const [y, mo, d, h, mi] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5])]
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59) return null
+  // 用 UTC 校验“这一天是否真实存在”（避免 2 月 30 日这类日期被放行）
+  const probe = new Date(Date.UTC(y, mo - 1, d))
+  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return null
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${String(y).padStart(4, '0')}-${pad(mo)}-${pad(d)}T${pad(h)}:${pad(mi)}`
+}
+
+/** 校验并归一「时刻」：接受 HH:MM / 完整日期时间 / 中文“晚上8点”这类兜底写法 */
+function asClock(v: unknown): string | null {
+  const s = asString(v)
+  if (!s) return null
+  const full = asLocalDateTime(s)
+  if (full) return full.slice(11, 16)
+  const direct = s.match(/^(\d{1,2}):(\d{2})/)
+  if (direct) {
+    const h = Number(direct[1])
+    const m = Number(direct[2])
+    if (h <= 23 && m <= 59) return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+  }
+  return null
+}
+
+/** 提前分钟数：只接受 0~1440 的整数 */
+function asMinutes(v: unknown): number | null {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v) : NaN
+  if (!Number.isFinite(n)) return null
+  if (n < 0 || n > 1440) return null
+  return Math.floor(n)
+}
+
+/** 时刻加减分钟（同一天内；越过 0 点收敛到 00:00，越到次日收敛到 23:59） */
+function shiftClock(clock: string, minutes: number): string {
+  const [h, m] = clock.split(':').map(Number)
+  let total = h * 60 + m - minutes
+  if (total < 0) total = 0
+  if (total > 23 * 60 + 59) total = 23 * 60 + 59
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
+}
+
+/** 归一重复规则：模型可能给 null / "none" / 不合法对象 */
+export function normalizeRepeatDraft(v: unknown): RepeatDraft | 'none' | null {
+  if (v === null || v === undefined) return null
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase()
+    if (s === 'none' || s === 'null' || s === '不重复') return 'none'
+    return null
+  }
+  if (typeof v !== 'object') return null
+  const o = v as Record<string, unknown>
+  const type = String(o.type ?? '').trim() as RepeatType
+  const allowed: RepeatType[] = ['daily', 'weekly', 'monthly', 'yearly', 'legalWorkday', 'dates']
+  if (!allowed.includes(type)) return null
+  const interval = Math.max(1, Math.min(365, Math.floor(Number(o.interval ?? 1) || 1)))
+  const draft: RepeatDraft = { type, interval }
+  if (type === 'weekly') {
+    const raw = Array.isArray(o.weekdays) ? o.weekdays : []
+    const wds = raw
+      .map((x) => Number(x))
+      .filter((x) => Number.isInteger(x) && x >= 0 && x <= 6)
+    if (wds.length) draft.weekdays = [...new Set(wds)].sort((a, b) => a - b)
+  }
+  if (type === 'monthly') {
+    const d = Math.floor(Number(o.monthDay ?? 0))
+    if (d >= 1 && d <= 31) draft.monthDay = d
+  }
+  if (type === 'yearly') {
+    const m = Math.floor(Number(o.yearMonth ?? 0))
+    const d = Math.floor(Number(o.monthDay ?? 0))
+    if (m >= 1 && m <= 12) draft.yearMonth = m
+    if (d >= 1 && d <= 31) draft.monthDay = d
+  }
+  if (type === 'dates') {
+    const raw = Array.isArray(o.dates) ? o.dates : []
+    const ds = raw
+      .map((x) => String(x).slice(0, 10))
+      .filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x))
+    if (!ds.length) return null // 指定日期没有日期 = 无法成立，退回不重复
+    draft.dates = [...new Set(ds)].sort()
+  }
+  return draft
+}
+
+/** 清洗短标题：复用「AI 自动起名」那套清洗（去引号/前缀/句末标点、截到 12 字），
+ *  保证语音建的标题和列表里 AI 起的标题是同一套口径。 */
+export function cleanDraftName(input: string): string {
+  return cleanAiTitle(input)
+}
+
+/** 模型原始输出（只当作“语义零件”，全部按 unknown 处理） */
+interface RawIntent {
+  name?: unknown
+  description?: unknown
+  start?: unknown
+  end?: unknown
+  reminder?: unknown
+  repeat?: unknown
+  projectId?: unknown
+}
+
+/** 组装发给模型的系统提示词（新建与再改改共用绝大部分规则） */
+function buildSystemPrompt(ctx: SpeechContext, today: string, nowClock: string): string {
+  const weekday = WEEKDAY_NAMES[new Date(`${today}T00:00:00+08:00`).getDay()]
+  const projectList = ctx.projects.length
+    ? ctx.projects.map((p) => `- ${p.name}（id=${p.id}）`).join('\n')
+    : '（这个账号还没有任何项目）'
+  const pageHint =
+    ctx.page === 'today'
+      ? '用户是在「今日任务」页语音新建任务'
+      : `用户是在项目「${ctx.projectName ?? ''}」页语音新建任务`
+  return [
+    '你是 MeiDay 任务录入助手。用户说了一句话（语音转写，可能带口头语、可能没说全），你要把它整理成一条任务，只输出 JSON。',
+    `当前时间：${today} ${nowClock}（${weekday}），时区 Asia/Shanghai。所有日期推算都以这个时间为基准。`,
+    pageHint + '。',
+    '可用的项目（projectId 只能从这里挑）：',
+    projectList,
+    '',
+    '输出字段（JSON）：',
+    '{',
+    `  "name": "任务短标题：2~${NAME_MAX_CHARS} 个汉字，能短就短（「吃饭」两个字就够）",`,
+    '  "description": "把用户原话理顺后的描述：去掉口头语、补标点，不改事实、不添加用户没说的内容",',
+    '  "start": "本地完整时间 YYYY-MM-DDTHH:MM，或 null",',
+    '  "end": "本地完整时间 YYYY-MM-DDTHH:MM，或 null",',
+    '  "reminder": "本地完整时间 YYYY-MM-DDTHH:MM，或 null；重复任务的提醒只给 HH:MM",',
+    '  "repeat": "null 或 {type, interval, weekdays, monthDay, yearMonth, dates}",',
+    '  "projectId": "上面列表里的项目 id，或 null"',
+    '}',
+    '',
+    '硬性规则：',
+    '1) 时间一律输出「已经算好的完整本地时间」，日期和星期都要按当前时间推准，别只给“几点”。',
+    '2) 用户没说时间 → start=null。不要自己补一个“现在”或“今天几点”。',
+    '3) 用户说了时刻、但今天这个点已经过去了 → 按离现在最近的下一次来理解，绝不能给成今天早些时候的过去时间。',
+    `   例：现在 ${nowClock} 说「8 点吃药」→ 如果 8 点已经过了，就给今天或明天最近的 8 点（下午 3 点说 8 点 = 今天 20:00；晚上 9 点说 8 点 = 明天 08:00）。`,
+    '4) 用户说了时段就按时段：早上/上午 → 早上那个钟点；下午/晚上 → 下午晚上那个钟点（同样遵守“过去了就顺延到下一次”）。',
+    '5) 只说了日期没说时刻（周五交报告）→ start=那天 00:00，end=null，reminder=null。',
+    '6) 明确区间（3 号到 5 号出差）→ start=起始日 00:00，end=结束日 23:59。',
+    '7) 截止只在用户明确说了「到…/截止…/之前」时才填；其他情况 end=null。',
+    '8) 提醒只在用户明确说了时刻时填：reminder = 那个时刻（说了「提前 N 分钟」就往前推 N 分钟）；只说日期没说时刻 → reminder=null。',
+    '9) 重复任务：用户没说时刻 → start、end、reminder 全部 null，只给 repeat；说了时刻 → start=第一次出现的那天+该时刻，reminder=该时刻（或提前 N 分钟）。',
+    '10) 重复映射：每天→daily/interval1；每隔两天→daily/interval2；每周三→weekly/weekdays[3]；周一到周五→weekly/weekdays[1,2,3,4,5]；每月5号→monthly/monthDay5；每年3月5日→yearly/yearMonth3/monthDay5；每个工作日→legalWorkday；指定几个日期→dates/dates[...]。',
+    '11) 没提到重复就 repeat=null；用户明确说“不重复/去掉重复”时 repeat="none"。',
+    '12) projectId 只能从上面的列表里挑；都不合适就 null，不要编。',
+    // 以下三条是「AI 自动起名」那套提示词的核心要求，原样沿用以保证风格一致
+    '13) name 的写法：用名词或动宾短语概括「我要做的这件事」，不是替别人派活（如「买牛奶」「发季度报表」「交设计稿」）；',
+    '    能用 2~4 个字说清就用短名（「吃饭」「买菜」「交稿」），绝不为了凑长度加修饰词；',
+    '    不要加「准时」「记得」「要」「准备」「去」这类填充词，除非它本身就是动作的一部分；',
+    '    不要包含日期、时间、金额、项目代号；不要出现「任务」「待办」「内容」「图片」「安排」这类空泛词；',
+    '    描述里出现的人名（小王、张三）只是对话参与者，除非整件事就是关于他，否则不要写进名字；',
+    '    多步任务取最终目的或最核心交付，不被顺序里的次要插曲带偏。',
+    '14) name 不要带引号、不要带「任务名：」前缀、不要带句号。',
+    '15) 只输出 JSON 本体：不要解释、不要 markdown 代码块。',
+    '',
+    'name 的示范（原话 → 标题）：',
+    '「今晚 9 点吃饭」→「吃饭」；「明天下午三点跟老王过一下方案」→「过方案」；',
+    '「把季度报表发给李总，再约下周评审」→「发报表并约评审」；「每天八点吃药」→「吃药」；',
+    '「周六晚 b 站直播公告：需要简历修改，提前发我打码后的简历，可连麦聊」→「看直播修改简历」。',
+  ].join('\n')
+}
+
+/** 再改改的补充说明（在通用提示词后追加） */
+function buildRefinePrompt(base: TaskDraft, transcript: string): string {
+  const lines = [
+    '',
+    '这次不是新建，而是「在已填好的表单上继续调整」。请以下面这份“当前表单”为基准：',
+    ' - 非空字段不要推翻，最多把名称/描述润色得更顺；用户主动清空的字段不要自作主张补回来；',
+    ' - 只有当前为空的字段，才可以用“最初的原话”补全；',
+    ' - 如果用户这次说了一句修改意见，以修改意见为准（优先级最高）；',
+    ' - 你无法判断的字段一律返回 null，表示保持原样；确实要清空某个字段时返回空字符串 ""。',
+    '',
+    '当前表单（JSON）：',
+    JSON.stringify(
+      {
+        name: base.name ?? '',
+        description: base.description ?? '',
+        start: base.start ?? '',
+        end: base.end ?? '',
+        reminder: base.reminder ?? '',
+        repeat: base.repeat ?? null,
+        projectId: base.projectId ?? null,
+      },
+      null,
+      0,
+    ),
+    transcript ? `最初的原话：「${transcript}」` : '（这次任务不是语音创建的，没有最初原话）',
+  ]
+  return lines.join('\n')
+}
+
+/** 把模型给的语义零件，按产品规则落地成表单值 */
+export function finalizeDraft(intent: RawIntent, ctx: SpeechContext): TaskDraft {
+  const today = ctx.today ?? todayKey()
+  const nowClock = ctx.nowClock ?? nowIso().slice(11, 16)
+  const isRefine = !!ctx.base
+  const base = ctx.base ?? {}
+  /** 字段语义：字符串（含空串）= 模型明确给了；null/undefined = 模型没判断，沿用基准 */
+  const given = (k: keyof RawIntent) => typeof (intent as Record<string, unknown>)[k] === 'string'
+
+  // ---- 名称 / 描述 ----
+  const nameRaw = asString(intent.name)
+  const descriptionRaw = asString(intent.description)
+  let name = nameRaw !== null ? cleanDraftName(nameRaw) : (base.name ?? '')
+  let description = descriptionRaw !== null ? descriptionRaw.slice(0, DESC_MAX_CHARS) : (base.description ?? '')
+  if (!name && description) name = cleanDraftName(description)
+  if (!description && name) description = name
+
+  // ---- 重复规则 ----
+  let repeat: RepeatDraft | null
+  const repeatRaw = normalizeRepeatDraft(intent.repeat)
+  if (repeatRaw === 'none') repeat = null
+  else if (repeatRaw) repeat = repeatRaw
+  else repeat = base.repeat ?? null
+
+  // ---- 开始 / 截止 / 提醒：模型直接给完整时间，这里只校验 ----
+  const startProvided = given('start')
+  const endProvided = given('end')
+  const reminderProvided = given('reminder')
+
+  let start = startProvided
+    ? (asLocalDateTime(intent.start) ?? '')
+    : isRefine
+      ? (base.start ?? '')
+      : ''
+  let end = endProvided ? (asLocalDateTime(intent.end) ?? '') : isRefine ? (base.end ?? '') : ''
+  let reminder = reminderProvided
+    ? (asLocalDateTime(intent.reminder) ?? asClock(intent.reminder) ?? '')
+    : isRefine
+      ? (base.reminder ?? '')
+      : ''
+
+  // 什么都没说时的兜底：今日页默认“现在”，项目页留空；重复任务不补开始时间
+  if (!start && !repeat && !isRefine && ctx.page === 'today') start = `${today}T${nowClock}`
+
+  // 提醒只给了时分（没带日期）时：普通任务补上开始那天的日期；没有开始时间就留空
+  if (reminder && !repeat && reminder.length <= 5) {
+    reminder = start ? `${dateKeyOf(start)}T${reminder}` : ''
+  }
+
+  // 重复任务的提醒只保留时分（与弹窗里的“重复提醒只选时间”一致）
+  if (repeat && reminder) reminder = reminder.length > 5 ? reminder.slice(11, 16) : reminder
+
+  // ---- 校验：不产生自相矛盾的组合 ----
+  if (start && end && end < start) end = ''
+  if (reminder && !repeat) {
+    if (end && reminder > end) reminder = ''
+    if (start && reminder < start && dateKeyOf(reminder) !== dateKeyOf(start)) reminder = ''
+  }
+
+  // ---- 项目 ----
+  const rawProject = asString(intent.projectId)
+  const projectId =
+    rawProject && ctx.projects.some((p) => p.id === rawProject)
+      ? rawProject
+      : isRefine
+        ? base.projectId
+        : undefined
+
+  const draft: TaskDraft = { name, description, start, end, reminder, repeat, projectId }
+  if (ctx.transcript) draft.transcript = ctx.transcript
+  return draft
+}
+
+/** 调模型抽取语义零件（内部用，失败抛错误由上层提示） */
+async function runIntent(
+  creds: CredFields,
+  system: string,
+  userText: string,
+): Promise<{ intent: RawIntent }> {
+  const res = await aiChat(creds, {
+    system,
+    parts: [{ type: 'text', text: userText }],
+    // 结构化抽取用低温度；预算给够是因为思考型模型会先花在 reasoning 上
+    temperature: 0.1,
+    maxTokens: 1600,
+    timeoutMs: 30_000,
+  })
+  const json = extractJson(res.text)
+  if (!json || typeof json !== 'object') {
+    throw new AiTitleError('任务解析失败：模型没有返回可用的 JSON', 'server')
+  }
+  return { intent: json as RawIntent }
+}
+
+/** 语音新建专用的起名提示词。
+ *
+ *  为什么不直接用 aiTitle 里那份：那份要求「6~10 个汉字」，是为了给「一段长描述」
+ *  起个能概括的名字；而语音这边往往就是一句很短的话（“今晚八点吃饭”），
+ *  硬套会把 2 个字的「吃饭」逼成「准时去吃晚饭」这种凑字数的结果。
+ *  这里改成「能短就短、绝不凑长度」，其余风格（动作短语、不写时间/人名/空泛词）保持一致。 */
+const VOICE_TITLE_PROMPT =
+  '你是任务短名生成器。用户会给一段任务描述，请为这条任务起一个中文短名。' +
+  '硬性要求：' +
+  '1) 只输出名字本身，不要任何解释、不要引号、不要句号、不要「任务名：」等前缀；' +
+  '2) 2~12 个汉字：能用 2~4 个字说清就用短名（如「吃饭」「买菜」「交稿」），' +
+  '绝不为了凑长度加修饰词；' +
+  '3) 不要加「准时」「记得」「要」「准备」「去」这类填充词，除非它本身就是动作的一部分；' +
+  '4) 不要包含日期、时间、截止、金额、项目代号，也不要出现「任务」「待办」「内容」「安排」这类空泛词；' +
+  '5) 用名词或动宾短语概括「我要做的这件事」，不是替别人派活；' +
+  '6) 描述里出现的人名（小王、张三）只是参与者，除非整件事就是关于他，否则不要写进名字；' +
+  '7) 多步任务取最终目的或最核心交付，不被次要插曲带偏。' +
+  '示例：「今晚八点吃饭」→「吃饭」；「明天下午三点跟老王过一下方案」→「过方案」；' +
+  '「把季度报表发给李总，再约下周评审」→「发报表并约评审」；' +
+  '「周六晚b站直播公告：需要简历修改，提前发我打码后的简历，可连麦聊。」→「看直播修改简历」。'
+
+/** 用描述生成一个「和现有 AI 起名一致」的标题：复用列表页那套起名函数，但换成语音专用的短名提示词。
+ *  失败（Key 无效、模型不支持、网络抖动）一律静默回退到解析出的名字。 */
+async function polishName(creds: CredFields, description: string, fallback: string): Promise<string> {
+  const text = (description ?? '').trim()
+  if (!text || !isAiConfigured(creds)) return fallback
+  try {
+    const r = await generateTaskTitle(creds, { description: text, imageDataUrls: [] }, { system: VOICE_TITLE_PROMPT })
+    return cleanAiTitle(r.title) || fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** 语音新建：一段话 → 任务草稿 */
+export async function parseTaskFromSpeech(
+  creds: CredFields,
+  transcript: string,
+  ctx: SpeechContext,
+): Promise<TaskDraft> {
+  const text = (transcript ?? '').trim()
+  if (!text) throw new AiTitleError('没有识别到内容', 'server')
+  const today = ctx.today ?? todayKey()
+  const nowClock = ctx.nowClock ?? nowIso().slice(11, 16)
+  const system = buildSystemPrompt(ctx, today, nowClock)
+  const { intent } = await runIntent(creds, system, `用户说：「${text}」`)
+  const draft = finalizeDraft(intent, { ...ctx, today, nowClock, transcript: text })
+  // 标题单独再起一次：解析提示词里虽有取名规则，但它同时背着时间/重复/分类的活，
+  // 名字质量不如专用起名函数稳定；这里用「AI 自动起名」同一份提示词兜底，
+  // 得到的标题与任务列表里自动补名的风格完全一致。
+  draft.name = await polishName(creds, draft.description || text, draft.name ?? '')
+  return draft
+}
+
+/** AI 再改改：当前表单 + 最初原话 +（可选）一句修改意见 → 新草稿 */
+export async function refineTaskDraft(
+  creds: CredFields,
+  base: TaskDraft,
+  ctx: SpeechContext,
+  instruction?: string,
+): Promise<TaskDraft> {
+  const today = ctx.today ?? todayKey()
+  const nowClock = ctx.nowClock ?? nowIso().slice(11, 16)
+  const transcript = (ctx.transcript ?? base.transcript ?? '').trim()
+  const system = buildSystemPrompt(ctx, today, nowClock) + buildRefinePrompt(base, transcript)
+  const instructionText = instruction?.trim() ?? ''
+  const ask = instructionText
+    ? `用户的修改意见：「${instructionText}」\n请按这条意见调整当前表单。`
+    : '用户没有补充意见，请按当前表单重排一版（让它更像一条完整的任务）。'
+  const { intent } = await runIntent(creds, system, ask)
+  return finalizeDraft(intent, { ...ctx, base, today, nowClock, transcript })
+}
