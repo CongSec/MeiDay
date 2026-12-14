@@ -17,8 +17,8 @@ import { startSyncPoll, stopSyncPoll } from '@/composables/useSyncPoll'
 import { ensureLegalCalendar } from '@/utils/legalWorkday'
 import { api, type AnnouncementItem } from '@/api/client'
 import AnnouncementModal from '@/components/AnnouncementModal.vue'
-import VoiceCaptureOverlay from '@/components/VoiceCaptureOverlay.vue'
-import { prearmVoiceCapture } from '@/composables/useVoiceInput'
+import VoiceCaptureCapsule from '@/components/VoiceCaptureCapsule.vue'
+import { prearmVoiceCapture, voiceState } from '@/composables/useVoiceInput'
 import type { Task } from '@/types'
 
 const auth = useAuthStore()
@@ -395,6 +395,9 @@ const FAB_LONG_PRESS_MS = 300
 let fabHoldTimer: number | undefined
 let fabLongFired = false
 
+/** 语音会话进行中：加号让位给胶囊（同一块位置，视觉上就是加号长成了胶囊） */
+const voiceActive = computed(() => voiceState.phase !== 'idle')
+
 function clearFabHold() {
   if (fabHoldTimer !== undefined) {
     window.clearTimeout(fabHoldTimer)
@@ -408,8 +411,14 @@ function onFabPointerDown(e: PointerEvent) {
   clearFabHold()
   // 当前页面没注册语音入口（比如设置页）就什么都不做，别误触发
   if (!mobileActions.voiceNewTask) return
-  // 先开麦：用户一开口它就在录，跟长按判定赛跑
-  prearmVoiceCapture(e.pointerId)
+  // 把这根手指交给加号自己：手指稍微滑出按钮也不会被当成「离开」，长按判定不会丢
+  try {
+    ;(e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId)
+  } catch {
+    /* 个别环境不支持指针捕获，忽略 */
+  }
+  // 先开麦：用户一开口它就在录，跟长按判定赛跑；顺带把起点高度交给它算「上滑取消」
+  prearmVoiceCapture(e.pointerId, e.clientY)
   fabHoldTimer = window.setTimeout(() => {
     fabHoldTimer = undefined
     if (!mobileActions.voiceNewTask) return
@@ -420,7 +429,7 @@ function onFabPointerDown(e: PointerEvent) {
 
 function onFabPointerUp() {
   // 只负责撤销「还可能要长按」的计时；松手怎么处理由 useVoiceInput 的窗口级监听收尾
-  // （浮层一出现就盖住了加号，pointerup 未必落在按钮上，所以不能依赖这里）
+  // （手指一旦上滑取消，落点未必还在按钮上，所以不能依赖这里）
   clearFabHold()
 }
 
@@ -558,22 +567,23 @@ function onFabClick() {
         </div>
       </div>
     </div>
-    <!-- 右下角圆形「新建任务」悬浮按钮（今日/项目视图注册后显示）：短按新建，长按语音新建 -->
+    <!-- 右下角圆形「新建任务」悬浮按钮（今日/项目视图注册后显示）：短按新建，长按语音新建。
+         touch-action:none 是关键：手机上按住时手指 slightest 一动，浏览器会把这次触摸当成滚动接管，
+         直接发 pointercancel 把录音掐断；声明这块区域不做浏览器手势，长按才稳。 -->
     <button
-      v-if="mobileActions.newTask"
-      class="fixed bottom-6 right-6 z-40 h-14 w-14 rounded-full bg-brand text-white shadow-fab flex items-center justify-center btn-press hover:bg-brand-dark animate-fab-in"
+      v-if="mobileActions.newTask && !voiceActive"
+      class="fixed bottom-6 right-6 z-40 h-14 w-14 touch-none rounded-full bg-brand text-white shadow-fab flex items-center justify-center btn-press hover:bg-brand-dark animate-fab-in"
       title="短按新建任务；长按说一句话智能新建"
       @pointerdown="onFabPointerDown"
       @pointerup="onFabPointerUp"
-      @pointerleave="onFabPointerUp"
       @pointercancel="onFabPointerUp"
       @click="onFabClick"
       @contextmenu.prevent
     >
       <AppIcon name="plus" :size="26" :stroke-width="2" />
     </button>
-    <!-- 语音输入浮层：录音/识别/整理三态（全站唯一，状态在 useVoiceInput 里） -->
-    <VoiceCaptureOverlay />
+    <!-- 语音输入胶囊：加号原地向左伸成一条声波+计时（无遮罩，页面照常可见） -->
+    <VoiceCaptureCapsule />
     <!-- Toast 已移至 App.vue 全局渲染 -->
     <UploadIndicator />
   </div>

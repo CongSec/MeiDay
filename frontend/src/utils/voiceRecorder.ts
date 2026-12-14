@@ -54,6 +54,11 @@ export interface RecordingSession {
   cancel(): void
   /** 当前已录时长（毫秒） */
   elapsedMs(): number
+  /**
+   * 当前的说话音量，0~1（只给界面画声波用，不参与录音内容）。
+   * 每帧调用一次即可，读的是分析节点里的实时波形，不额外占资源。
+   */
+  level(): number
 }
 
 /** 判断当前环境能不能录音（安全上下文 + 有 getUserMedia） */
@@ -128,6 +133,12 @@ export async function startRecording(): Promise<RecordingSession> {
   if (Math.abs(ctx.sampleRate - TARGET_SAMPLE_RATE) > 1) needsResample = true
 
   const source = ctx.createMediaStreamSource(stream)
+  // 实时音量分析节点：只给界面画声波用，不改变录进文件的声音。
+  // fftSize 256 ≈ 16ms 一个窗口，够跟上说话的起伏，又不会抖得像噪声。
+  const analyser = ctx.createAnalyser()
+  analyser.fftSize = 256
+  analyser.smoothingTimeConstant = 0.8
+  const waveBuf = new Uint8Array(analyser.fftSize)
   // 4096 的缓冲：够稳又不至于让降采样算得太碎
   const processor = ctx.createScriptProcessor(4096, 1, 1)
   const chunks: Float32Array[] = []
@@ -141,7 +152,8 @@ export async function startRecording(): Promise<RecordingSession> {
   // 必须接到 destination 才会触发 onaudioprocess；用 0 增益的静音节点，避免把麦克风回放出来
   const mute = ctx.createGain()
   mute.gain.value = 0
-  source.connect(processor)
+  source.connect(analyser)
+  analyser.connect(processor)
   processor.connect(mute)
   mute.connect(ctx.destination)
   // 个别 WebView 会把新建的 AudioContext 停在 suspended 状态（此时 onaudioprocess 不触发，
@@ -155,6 +167,7 @@ export async function startRecording(): Promise<RecordingSession> {
     try {
       processor.disconnect()
       mute.disconnect()
+      analyser.disconnect()
       source.disconnect()
     } catch {
       /* 已断开时忽略 */
@@ -178,6 +191,19 @@ export async function startRecording(): Promise<RecordingSession> {
   return {
     elapsedMs(): number {
       return finished ? recordedMs : Math.min(MAX_RECORD_MS, Date.now() - startedAt)
+    },
+    level(): number {
+      if (finished) return 0
+      analyser.getByteTimeDomainData(waveBuf)
+      // 波形取样点以 128 为零电平，先转成 -1~1 再算均方根（≈ 这一瞬间有多响）
+      let sum = 0
+      for (let i = 0; i < waveBuf.length; i += 1) {
+        const v = (waveBuf[i] - 128) / 128
+        sum += v * v
+      }
+      const rms = Math.sqrt(sum / waveBuf.length)
+      // 人说话时 rms 大致落在 0.02~0.25：先放大再开方，小声也能看出起伏，大声不爆表
+      return Math.min(1, Math.pow(rms * 4.5, 0.65))
     },
     cancel(): void {
       if (finished) return

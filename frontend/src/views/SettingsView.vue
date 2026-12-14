@@ -78,7 +78,7 @@ async function setAiEnabled(val: boolean) {
     notifyPrefs.value = await api.setNotifyPrefs({ ai_title_enabled: val })
     // 立刻让本地缓存同步，否则已排队的起名任务还可能再发一次请求
     setAiEnabledCache(val)
-    ui.toast(val ? 'AI 自动起名已开启' : 'AI 自动起名已关闭')
+    ui.toast(val ? 'AI 功能已开启' : 'AI 功能已关闭')
     logAudit('修改设置', safeDetail('更新 AI 自动起名开关：' + (val ? '开启' : '关闭')))
   } catch (e) {
     ui.toast((e as Error).message || '保存失败', 'error')
@@ -462,7 +462,7 @@ async function save() {
         我的统计
       </div>
       <div class="text-[11px] text-slate-400 mt-0.5">数据仅存于你的 OSS 存储桶，服务器不可修改</div>
-      <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div class="mt-3 grid grid-cols-2 gap-3">
         <div class="rounded-lg bg-slate-50 border border-slate-100 p-3">
           <div class="text-xs text-slate-400">使用 MeiDay 天数</div>
           <div class="text-2xl font-bold text-slate-800 mt-1">
@@ -540,24 +540,26 @@ async function save() {
                 还没有绑定回调 ID，填一个 ID 添加后即可生效（列表为空等于未开启回调）。
               </div>
 
-              <div class="mt-2 flex flex-col sm:flex-row gap-2">
+              <!-- 手机上：两个输入框并排一行（原来是上下摞），“添加”按钮整行宽；
+                   宽屏：仍旧一行放得下 ID、备注和按钮 -->
+              <div class="mt-2 grid grid-cols-2 gap-2 sm:flex">
                 <input
                   v-model="newCallbackId"
                   type="text"
                   placeholder="回调 ID（自定义）"
                   autocomplete="off"
-                  class="flex-1 border rounded-lg px-2.5 py-1.5 text-[12px] outline-none focus:ring-2 focus:ring-brand/50 font-mono"
+                  class="min-w-0 border rounded-lg px-2.5 py-1.5 text-[12px] outline-none focus:ring-2 focus:ring-brand/50 font-mono sm:flex-1"
                 />
                 <input
                   v-model="newCallbackRemark"
                   type="text"
-                  placeholder="备注（可选，添加后不可修改）"
+                  placeholder="备注（可选）"
                   autocomplete="off"
-                  class="sm:w-48 border rounded-lg px-2.5 py-1.5 text-[12px] outline-none focus:ring-2 focus:ring-brand/50"
+                  class="min-w-0 border rounded-lg px-2.5 py-1.5 text-[12px] outline-none focus:ring-2 focus:ring-brand/50 sm:w-48 sm:flex-none"
                 />
                 <button
                   type="button"
-                  class="px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-brand hover:opacity-90 shrink-0 disabled:opacity-60"
+                  class="col-span-2 w-full py-1.5 rounded-lg text-[12px] font-medium text-white bg-brand hover:opacity-90 disabled:opacity-60 sm:col-span-1 sm:w-auto sm:shrink-0 sm:px-3"
                   :disabled="callbackBusy"
                   @click="addCallbackId"
                 >添加</button>
@@ -615,7 +617,7 @@ async function save() {
       <div class="flex items-center justify-between gap-3">
         <div class="flex items-center gap-2 text-sm font-semibold text-slate-800">
           <AppIcon name="sparkle" :size="16" class="text-brand" />
-          AI 自动起名
+          AI功能
         </div>
         <button
           type="button"
@@ -633,7 +635,7 @@ async function save() {
         </button>
       </div>
       <div class="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
-        新建任务不填名字时，自动用描述或图片生成一个短任务名
+        新建任务不填名字时，自动用描述或图片生成一个短任务名;长按新建任务智能语音添加任务
       </div>
 
       <div class="mt-3 space-y-3">
@@ -646,7 +648,7 @@ async function save() {
             v-model="form.aiBaseUrl"
             name="settings_ai_base_url"
             autocomplete="off"
-            placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+            placeholder="https://api.deepseek.com"
             class="w-full border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
           />
         </div>
@@ -659,7 +661,7 @@ async function save() {
             v-model="form.aiModel"
             name="settings_ai_model"
             autocomplete="off"
-            placeholder="qwen-vl-max"
+            placeholder="deepseek-flash"
             class="w-full border rounded-lg px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-brand/50 font-mono"
           />
         </div>

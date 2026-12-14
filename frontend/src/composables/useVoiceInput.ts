@@ -48,6 +48,11 @@ export const voiceState = reactive({
   label: '',
   /** 出错时的一句话提示 */
   error: '',
+  /**
+   * 手指已经上滑到「松开就取消」的位置（左上角胶囊据此刻变红并改文案）。
+   * 只是提示，真正丢弃发生在松手那一刻。
+   */
+  cancelHint: false,
 })
 
 /** 本次「按下—松手」的代号：每次作废就 +1，用来丢弃还在路上的异步结果 */
@@ -71,10 +76,28 @@ let currentHandler: ((text: string) => Promise<void> | void) | null = null
 let currentAbort: (() => void) | null = null
 let tickTimer: number | undefined
 let finishing = false
+/** 按下的那一刻手指在哪（用来算上滑距离）；拿不到就放弃手势取消这条路径 */
+let startY: number | null = null
+/** 这一次是不是想取消（上滑过线且仍未滑回来） */
+let cancelIntent = false
+
+/**
+ * 上滑取消的判定距离：手指从按下位置往上移动这么多像素，就认为用户想放弃这一句。
+ * 松手才真正丢弃，所以中途滑回来还能反悔。
+ */
+const CANCEL_SLIDE_PX = 72
 
 /** 当前是否有语音会话在进行（用于屏蔽重复触发） */
 export function isVoiceBusy(): boolean {
   return armed || voiceState.phase !== 'idle'
+}
+
+/**
+ * 实时音量 0~1，给界面画声波用（每帧调用一次即可）。
+ * 没有会话时返回 0，调用方不必判断状态。
+ */
+export function voiceLevel(): number {
+  return session ? session.level() : 0
 }
 
 /** 收尾：清定时器、摘全局监听 */
@@ -85,6 +108,7 @@ function clearTimers(): void {
   }
   window.removeEventListener('pointerup', onWindowPointerUp)
   window.removeEventListener('pointercancel', onWindowPointerUp)
+  window.removeEventListener('pointermove', onWindowPointerMove)
 }
 
 /** 整轮作废：停表、摘监听、清状态；还在启动中的麦克风由它自己 resolve 时关掉 */
@@ -102,19 +126,38 @@ function resetGesture(): void {
   currentAbort = null
   armError = null
   armFailure = null
+  startY = null
+  cancelIntent = false
   voiceState.phase = 'idle'
   voiceState.elapsed = 0
   voiceState.label = ''
+  voiceState.cancelHint = false
 }
 
-/** 窗口级松手：手指离开屏幕就结束（浮层里的按钮自己的 click 由它自己处理） */
+/**
+ * 上滑取消：按住期间手指往上走，越过阈值就把这一轮标记为「想取消」，
+ * 胶囊上会立刻变红并改成「松开取消」；中途滑回原位就撤销这个意图。
+ */
+function onWindowPointerMove(e: PointerEvent): void {
+  if (!armed || !committed || startY === null) return
+  if (armPointerId !== null && e.pointerId !== armPointerId) return
+  // 只认「往上」：clientY 变小 = 手指上移
+  const movedUp = startY - e.clientY
+  const next = movedUp >= CANCEL_SLIDE_PX
+  if (next === cancelIntent) return
+  cancelIntent = next
+  voiceState.cancelHint = next
+  try {
+    navigator.vibrate?.(next ? 12 : 0)
+  } catch {
+    /* 不支持振动的环境忽略 */
+  }
+}
+
+/** 窗口级松手：手指离开屏幕就结束（短按丢弃，长按走识别，上滑取消则整段作废） */
 function onWindowPointerUp(e: PointerEvent): void {
   if (!armed) return
   if (armPointerId !== null && e.pointerId !== armPointerId) return
-  const target = e.target as HTMLElement | null
-  // 松手落点如果就是浮层上的按钮（停止/取消），交给按钮自己的 click 处理，
-  // 否则会出现「点取消先被当成松手停止」的竞态
-  if (target?.closest?.('[data-voice-controls]')) return
   releaseVoiceCapture()
 }
 
@@ -139,7 +182,7 @@ function armRejected(reason: string): { ok: false; reason: string } {
  * 返回 ok=false 表示这次根本开不了麦（凭证/配置/环境），原因留到长按成立时再说——
  * 短按路径不应该因为「没登录 / 没配语音识别」这种状态弹任何提示。
  */
-export function prearmVoiceCapture(pointerId?: number): { ok: boolean; reason?: string } {
+export function prearmVoiceCapture(pointerId?: number, pointerStartY?: number): { ok: boolean; reason?: string } {
   if (isVoiceBusy()) return { ok: false, reason: '正在录音，先完成这一句' }
 
   const auth = useAuthStore()
@@ -158,12 +201,15 @@ export function prearmVoiceCapture(pointerId?: number): { ok: boolean; reason?: 
   pendingRelease = false
   finishing = false
   armPointerId = pointerId ?? null
+  startY = Number.isFinite(pointerStartY) ? (pointerStartY as number) : null
+  cancelIntent = false
   armFailure = null
   armError = null
   currentHandler = null
   currentAbort = null
   session = null
   voiceState.error = ''
+  voiceState.cancelHint = false
 
   // 手指按下就开始开麦：不 await、不占住事件循环，用户一开口它就在录了。
   starting = startRecording().then(
@@ -194,6 +240,7 @@ export function prearmVoiceCapture(pointerId?: number): { ok: boolean; reason?: 
   // 松手可能落在浮层上（浮层一出现就盖住了加号），所以监听窗口而不是按钮
   window.addEventListener('pointerup', onWindowPointerUp)
   window.addEventListener('pointercancel', onWindowPointerUp)
+  window.addEventListener('pointermove', onWindowPointerMove)
   return { ok: true }
 }
 
@@ -242,10 +289,28 @@ export function commitVoiceCapture(
   if (pendingRelease) void finishRecording()
 }
 
-/** 手指松开/移出按钮：短按就整段丢弃，长按就结束录音走识别 */
+/** 手指松开/移出按钮：短按就整段丢弃，上滑取消也丢弃，长按就结束录音走识别 */
 export function releaseVoiceCapture(): void {
   if (!armed) return
   armed = false
+  if (cancelIntent) {
+    // 上滑取消：用户明确放弃这一句，不识别、不提示，麦克风立刻关掉
+    if (session) {
+      try {
+        session.cancel()
+      } catch {
+        /* 已经结束了 */
+      }
+      session = null
+    }
+    resetGesture()
+    try {
+      navigator.vibrate?.(8)
+    } catch {
+      /* 不支持振动的环境忽略 */
+    }
+    return
+  }
   if (!committed) {
     // 短按：这段声音不要了。不上传、不保存、不提示。
     if (session) {
@@ -368,11 +433,13 @@ export function cancelVoiceCapture(): void {
 /**
  * 兼容入口：不经过「加号按下」手势的调用方（例如任务弹窗里长按「改改」）。
  * 直接开麦并立刻进入语音态，没有「按下即预热」那一层。
+ * 传入 pointer 的位置信息后，这条路径同样支持「上滑松手取消」。
  */
 export async function startVoiceCapture(
   handler: (text: string) => Promise<void> | void,
+  pointer?: { pointerId?: number; startY?: number },
 ): Promise<{ ok: boolean; reason?: string }> {
-  const pre = prearmVoiceCapture()
+  const pre = prearmVoiceCapture(pointer?.pointerId, pointer?.startY)
   if (!pre.ok) {
     if (pre.reason) useUiStore().toast(pre.reason, 'error')
     return { ok: false, reason: pre.reason }

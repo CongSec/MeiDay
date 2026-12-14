@@ -1570,9 +1570,10 @@ async function confirmCalendarDelete() {
     </div>
     <div class="mt-0.5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
       <div class="text-xs text-slate-400 leading-relaxed">把过去完成删除的时间任务存入胶囊封印起来，减少数据加载带来的性能</div>
-      <div class="flex flex-wrap items-center gap-2">
+      <!-- 导出/导入/清空/扫描：手机上两列等宽（原来四个窄按钮各占一行、右边空一片），宽屏恢复一行 -->
+      <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
         <button
-          class="inline-flex items-center gap-1.5 shrink-0 px-3 py-1.5 rounded-lg text-xs border border-slate-200 hover:bg-slate-50 disabled:opacity-60"
+          class="inline-flex w-full items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-slate-200 hover:bg-slate-50 disabled:opacity-60 sm:w-auto sm:shrink-0"
           :disabled="exportBusy"
           @click="exportTrash"
         >
@@ -1580,14 +1581,14 @@ async function confirmCalendarDelete() {
           {{ exportBusy ? '导出中…' : '导出备份' }}
         </button>
         <button
-          class="inline-flex items-center gap-1.5 shrink-0 px-3 py-1.5 rounded-lg text-xs border border-slate-200 hover:bg-slate-50"
+          class="inline-flex w-full items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-slate-200 hover:bg-slate-50 sm:w-auto sm:shrink-0"
           @click="onPickImport"
         >
           <AppIcon name="upload" :size="13" class="text-slate-500" />
           从备份导入
         </button>
         <button
-          class="inline-flex items-center gap-1.5 shrink-0 px-3 py-1.5 rounded-lg text-xs border border-red-200 text-red-500 hover:bg-red-50 disabled:opacity-60"
+          class="inline-flex w-full items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-red-200 text-red-500 hover:bg-red-50 disabled:opacity-60 sm:w-auto sm:shrink-0"
           :disabled="clearBusy"
           @click="clearOpen = true"
         >
@@ -1595,7 +1596,7 @@ async function confirmCalendarDelete() {
           {{ clearBusy ? '清空中…' : '清空时间胶囊' }}
         </button>
         <button
-          class="inline-flex items-center gap-1.5 shrink-0 px-3 py-1.5 rounded-lg text-xs border border-slate-200 hover:bg-slate-50 disabled:opacity-60"
+          class="inline-flex w-full items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-slate-200 hover:bg-slate-50 disabled:opacity-60 sm:w-auto sm:shrink-0"
           :disabled="scanning || viewLoading"
           @click="openYearPicker"
         >
@@ -1606,12 +1607,13 @@ async function confirmCalendarDelete() {
       <input ref="fileInput" type="file" accept=".zip,.json,application/json,application/zip" class="hidden" @change="onImportFile" />
     </div>
 
-    <!-- 多视图切换：项目 / 日历 / 热力图 / 趋势 / 资源 -->
-    <div class="mt-3 flex flex-wrap items-center gap-1.5">
+    <!-- 多视图切换：项目 / 日历 / 热力图 / 趋势 / 资源
+         手机上三列等宽排（5 个正好两行、都看得见），宽屏恢复一行自动换行 -->
+    <div class="mt-3 grid grid-cols-3 gap-1.5 sm:flex sm:flex-wrap sm:items-center">
       <button
         v-for="tab in VIEW_TABS"
         :key="tab.key"
-        class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
+        class="inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors sm:w-auto"
         :class="viewMode === tab.key ? 'bg-brand text-white' : 'border border-slate-200 text-slate-600 hover:bg-slate-50'"
         :disabled="viewLoading"
         @click="switchView(tab.key)"

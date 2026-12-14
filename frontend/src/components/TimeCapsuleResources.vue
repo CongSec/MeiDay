@@ -318,9 +318,9 @@ function fileExtLabel(item: ResourceItem): string {
         </button>
       </div>
 
-      <!-- 筛选栏 -->
-      <div class="mb-2 flex flex-wrap items-center gap-2 text-xs">
-        <select v-model="typeFilter" class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none">
+      <!-- 筛选栏：手机上两列等宽排（原来每个筛选框各占一行、右边空一片）；宽屏恢复一行自动换行 -->
+      <div class="mb-2 grid grid-cols-2 gap-2 text-xs sm:flex sm:flex-wrap sm:items-center">
+        <select v-model="typeFilter" class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none sm:w-auto">
           <option value="all">全部类型</option>
           <option value="image">图片</option>
           <option value="pdf">PDF</option>
@@ -328,19 +328,19 @@ function fileExtLabel(item: ResourceItem): string {
           <option value="other">其它</option>
         </select>
 
-        <select v-model="projectFilter" class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none">
+        <select v-model="projectFilter" class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none sm:w-auto">
           <option value="all">全部项目</option>
           <option v-for="p in projectOptions" :key="p" :value="p">{{ p }}</option>
         </select>
 
-        <select v-model="timeRange" class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none">
+        <select v-model="timeRange" class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none sm:w-auto">
           <option value="all">全部时间</option>
           <option value="7d">近 7 天</option>
           <option value="30d">近 30 天</option>
           <option value="90d">近 90 天</option>
         </select>
 
-        <select v-model="sortBy" class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none">
+        <select v-model="sortBy" class="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 focus:border-brand focus:outline-none sm:w-auto">
           <option value="time-desc">时间 ↓</option>
           <option value="time-asc">时间 ↑</option>
           <option value="size-desc">大小 ↓</option>
@@ -348,12 +348,12 @@ function fileExtLabel(item: ResourceItem): string {
           <option value="name-asc">名称</option>
         </select>
 
-        <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 cursor-pointer select-none">
+        <label class="col-span-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 cursor-pointer select-none sm:col-span-1 sm:w-auto">
           <input v-model="onlyOrphan" type="checkbox" class="accent-brand" />
           仅未引用
         </label>
 
-        <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 cursor-pointer select-none">
+        <label class="col-span-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-slate-600 cursor-pointer select-none sm:col-span-1 sm:w-auto">
           <input v-model="bigEnabled" type="checkbox" class="accent-brand" />
           大文件 ≥
           <input

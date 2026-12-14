@@ -298,10 +298,12 @@ onUnmounted(() => {
     </div>
     <div v-if="cleanMsg" class="mt-3 text-sm text-slate-600 bg-slate-50 border border-slate-100 rounded-lg px-3 py-2">{{ cleanMsg }}</div>
 
-    <div class="mt-4 flex flex-wrap items-end gap-2">
+    <!-- 筛选控件：手机上按两列格子排（每个控件撑满格宽，不再各占一行、右边空一片）；
+         宽屏恢复成原来的一行自动换行 -->
+    <div class="mt-4 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-end">
       <div>
         <label class="text-[11px] text-slate-400 block mb-1">行为</label>
-        <select v-model="action" class="w-48 border rounded-lg px-2.5 py-1.5 text-sm bg-white" @change="applyFilter">
+        <select v-model="action" class="w-full border rounded-lg px-2.5 py-1.5 text-sm bg-white sm:w-48" @change="applyFilter">
           <option value="">全部行为（{{ facets.actions.total }}）</option>
           <option v-for="a in actionOptions" :key="a.action" :value="a.action">
             {{ a.action }}（{{ a.count }}）
@@ -310,7 +312,7 @@ onUnmounted(() => {
       </div>
       <div>
         <label class="text-[11px] text-slate-400 block mb-1">IP</label>
-        <select v-model="ip" class="w-44 border rounded-lg px-2.5 py-1.5 text-sm bg-white" @change="applyFilter">
+        <select v-model="ip" class="w-full border rounded-lg px-2.5 py-1.5 text-sm bg-white sm:w-44" @change="applyFilter">
           <option value="">全部IP（{{ facets.ips.total }}）</option>
           <option v-for="i in ipOptions" :key="i.ip" :value="i.ip">
             {{ i.ip }}（{{ i.count }}）
@@ -321,7 +323,7 @@ onUnmounted(() => {
         <label class="text-[11px] text-slate-400 block mb-1">安全</label>
         <select
           v-model="security"
-          class="w-28 border rounded-lg px-2.5 py-1.5 text-sm bg-white"
+          class="w-full border rounded-lg px-2.5 py-1.5 text-sm bg-white sm:w-28"
           @change="applyFilter"
         >
           <option value="">全部（{{ facets.security.total }}）</option>
@@ -330,24 +332,34 @@ onUnmounted(() => {
         </select>
       </div>
       <div>
+        <label class="text-[11px] text-slate-400 block mb-1">每页</label>
+        <select v-model="limit" class="w-full border rounded-lg px-2.5 py-1.5 text-sm bg-white sm:w-24" @change="applyFilter">
+          <option :value="50">50</option>
+          <option :value="100">100</option>
+          <option :value="200">200</option>
+          <option :value="500">500</option>
+        </select>
+      </div>
+      <!-- 时间范围在手机上占满整行：半格太窄，日期时间会被切掉 -->
+      <div class="col-span-2 sm:col-span-1">
         <label class="text-[11px] text-slate-400 block mb-1">开始时间</label>
         <input
           v-model="startTime"
           type="datetime-local"
-          class="w-44 border rounded-lg px-2.5 py-1.5 text-sm bg-white"
+          class="w-full border rounded-lg px-2.5 py-1.5 text-sm bg-white sm:w-44"
           @keydown.enter="applyFilter"
         />
       </div>
-      <div>
+      <div class="col-span-2 sm:col-span-1">
         <label class="text-[11px] text-slate-400 block mb-1">结束时间</label>
         <input
           v-model="endTime"
           type="datetime-local"
-          class="w-44 border rounded-lg px-2.5 py-1.5 text-sm bg-white"
+          class="w-full border rounded-lg px-2.5 py-1.5 text-sm bg-white sm:w-44"
           @keydown.enter="applyFilter"
         />
       </div>
-      <div class="flex-1 min-w-[240px]">
+      <div class="col-span-2 sm:min-w-[240px] sm:flex-1">
         <label class="text-[11px] text-slate-400 block mb-1">搜索</label>
         <input
           v-model="keyword"
@@ -357,17 +369,8 @@ onUnmounted(() => {
           @keydown.enter="applyFilter"
         />
       </div>
-      <div>
-        <label class="text-[11px] text-slate-400 block mb-1">每页</label>
-        <select v-model="limit" class="w-24 border rounded-lg px-2.5 py-1.5 text-sm bg-white" @change="applyFilter">
-          <option :value="50">50</option>
-          <option :value="100">100</option>
-          <option :value="200">200</option>
-          <option :value="500">500</option>
-        </select>
-      </div>
       <button
-        class="px-3 py-1.5 rounded-lg border border-slate-200 text-sm text-slate-600 hover:bg-slate-50"
+        class="col-span-2 w-full rounded-lg border border-slate-200 py-1.5 text-sm text-slate-600 hover:bg-slate-50 sm:col-span-1 sm:w-auto sm:px-3 sm:py-1.5"
         @click="applyFilter"
       >
         筛选

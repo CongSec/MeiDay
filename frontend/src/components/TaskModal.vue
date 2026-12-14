@@ -404,6 +404,9 @@ const canRefine = computed(() => !props.subtaskMode && !props.capsuleEdit)
 const REFINE_LONG_PRESS_MS = 450
 let refineHoldTimer: number | undefined
 let refineLongFired = false
+/** 按下「改改」时的指针信息：交给语音层算「上滑松手取消」 */
+let refinePointerId: number | undefined
+let refinePointerY: number | undefined
 
 function clearRefineHold(): void {
   if (refineHoldTimer !== undefined) {
@@ -416,6 +419,8 @@ function onRefinePointerDown(e: PointerEvent): void {
   if (e.pointerType === 'mouse' && e.button !== 0) return
   if (refining.value || saving.value) return
   refineLongFired = false
+  refinePointerId = e.pointerId
+  refinePointerY = e.clientY
   clearRefineHold()
   refineHoldTimer = window.setTimeout(() => {
     refineHoldTimer = undefined
@@ -444,9 +449,12 @@ function onRefineClick(): void {
 
 /** 长按：继续语音识别，把这句话当成修改意见 */
 async function refineByVoice(): Promise<void> {
-  await startVoiceCapture(async (text) => {
-    await runRefine(text)
-  })
+  await startVoiceCapture(
+    async (text) => {
+      await runRefine(text)
+    },
+    { pointerId: refinePointerId, startY: refinePointerY },
+  )
 }
 
 /** 跑一次重排/改改（instruction 为空 = 纯重排） */
