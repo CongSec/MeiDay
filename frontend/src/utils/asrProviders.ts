@@ -16,7 +16,7 @@ import { DEFAULT_AI_BASE_URL } from './aiTitle'
 
 /** 解析完成的识别配置 */
 export interface AsrConfig {
-  /** 请求形状 */
+  /** 请求形状（日志与报错里直接用它说明「按哪种接口格式发」） */
   shape: AsrShape
   /** 完整接口地址（已拼好路径） */
   endpoint: string
@@ -24,8 +24,6 @@ export interface AsrConfig {
   model: string
   /** 使用的 Key */
   key: string
-  /** 展示用：给日志/提示看的服务商名 */
-  label: string
 }
 
 /** 识别失败分类：上层据此给人话提示 */
@@ -104,13 +102,6 @@ export function asrEndpointOf(shape: AsrShape, rawInput: string): string {
   return `${raw}/audio/transcriptions`
 }
 
-/** 服务商展示名 */
-function labelOf(shape: AsrShape): string {
-  if (shape === 'deepseek') return 'DeepSeek 语音识别'
-  if (shape === 'dashscope') return '阿里百炼语音识别'
-  return 'OpenAI 兼容语音识别'
-}
-
 /** 汇总当前凭证下的语音识别配置：地址与 Key 全部复用「AI 自动起名」那栏，
  *  模型名优先用设置里的「语音模型」，留空则按服务商给内置默认。 */
 export function resolveAsrConfig(creds: CredFields): AsrConfig {
@@ -118,7 +109,7 @@ export function resolveAsrConfig(creds: CredFields): AsrConfig {
   const endpoint = asrEndpointOf(shape, defaultAsrBase(creds))
   const model = (creds.asrModel ?? '').trim() || defaultAsrModel(shape, endpoint)
   const key = (creds.aiKey ?? '').trim()
-  return { shape, endpoint, model, key, label: labelOf(shape) }
+  return { shape, endpoint, model, key }
 }
 
 /** 配置是否可用（地址要有、Key 要有；openai 形状还要求有模型，否则服务端会 400） */
@@ -196,7 +187,7 @@ function httpErrorToAsrError(status: number, body: string, cfg: AsrConfig): AsrE
   }
   if (status === 404) {
     return new AsrError(
-      `语音识别地址不存在（404）：当前按「${cfg.label}」的地址格式拼成了 ${cfg.endpoint}，请在设置页检查地址该填基址还是完整接口地址`,
+      `语音识别地址不存在（404）：当前按接口形态「${cfg.shape}」拼成了 ${cfg.endpoint}，请在设置页检查地址该填基址还是完整接口地址`,
       'config',
       status,
     )
