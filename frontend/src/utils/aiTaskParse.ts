@@ -15,8 +15,15 @@
  *  - 提醒 = 用户说的那个时刻（说了提前 N 分钟就往前推 N）
  */
 
-import type { CredFields, Project, RepeatDraft, RepeatType, TaskDraft } from '@/types'
-import { aiChat, AiTitleError, cleanAiTitle, generateTaskTitle, isAiConfigured } from './aiTitle'
+import type { AttachmentMeta, CredFields, Project, RepeatDraft, RepeatType, TaskDraft } from '@/types'
+import {
+  aiChat,
+  AiTitleError,
+  cleanAiTitle,
+  generateTaskTitle,
+  isAiConfigured,
+  type ContentPart,
+} from './aiTitle'
 import { dateKeyOf, nowIso, todayKey } from './time'
 
 /** 提示词里描述任务发生页面的上下文 */
@@ -35,6 +42,19 @@ export interface SpeechContext {
   transcript?: string
   /** 再改改时的当前表单内容（作为重排基准） */
   base?: TaskDraft
+  /** 再改改时这条任务的全部附件（含本次新上传的）：图片会真发给模型看，文档只报文件名 */
+  attachments?: AttachmentMeta[]
+  /** 再改改时实际读到的图片（已压缩成 data URL，随请求一起发给模型） */
+  images?: { name: string; dataUrl: string }[]
+  /** 再改改时同一个弹窗内之前几轮的历史（用户意见 + 该轮结果） */
+  history?: RefineRound[]
+}
+
+/** 「AI 再改改」的一轮历史：用户说了什么 + 这一轮改出来的草稿 */
+export interface RefineRound {
+  /** 用户这一轮的修改意见；空串表示短按的「纯重排」 */
+  instruction: string
+  draft: TaskDraft
 }
 
 const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
@@ -182,12 +202,20 @@ function buildSystemPrompt(ctx: SpeechContext, today: string, nowClock: string):
   const projectList = ctx.projects.length
     ? ctx.projects.map((p) => `- ${p.name}（id=${p.id}）`).join('\n')
     : '（这个账号还没有任何项目）'
-  const pageHint =
-    ctx.page === 'today'
+  // 场景要分清：语音新建 vs 弹窗里的「再改改」。旧文案在两条路径上都写“语音新建任务”，
+  // 到再改改时就会和后面追加的“这次不是新建”自相矛盾，模型容易按新建的规则硬编时间。
+  const pageHint = ctx.base
+    ? ctx.projectName
+      ? `用户正在任务弹窗里调整一条已有任务（表单当前选中的项目是「${ctx.projectName}」，可以沿用，也可以按用户的话改）`
+      : '用户正在任务弹窗里调整一条已有任务（表单还没选项目）'
+    : ctx.page === 'today'
       ? '用户是在「今日任务」页语音新建任务'
       : `用户是在项目「${ctx.projectName ?? ''}」页语音新建任务`
+  const opening = ctx.base
+    ? '你是 MeiDay 任务录入助手。用户正在一条已填好的任务上提修改意见，你要按意见把这条任务调整好，只输出 JSON。'
+    : '你是 MeiDay 任务录入助手。用户说了一句话（语音转写，可能带口头语、可能没说全），你要把它整理成一条任务，只输出 JSON。'
   return [
-    '你是 MeiDay 任务录入助手。用户说了一句话（语音转写，可能带口头语、可能没说全），你要把它整理成一条任务，只输出 JSON。',
+    opening,
     `当前时间：${today} ${nowClock}（${weekday}），时区 Asia/Shanghai。所有日期推算都以这个时间为基准。`,
     pageHint + '。',
     '可用的项目（projectId 只能从这里挑）：',
@@ -235,9 +263,61 @@ function buildSystemPrompt(ctx: SpeechContext, today: string, nowClock: string):
   ].join('\n')
 }
 
+/** 历史里「这一轮结果」的紧凑快照：描述截到 2000 字，避免把请求撑爆 */
+function snapshotDraft(d: TaskDraft): Record<string, unknown> {
+  return {
+    name: d.name ?? '',
+    description: (d.description ?? '').slice(0, 2000),
+    start: d.start ?? '',
+    end: d.end ?? '',
+    reminder: d.reminder ?? '',
+    repeat: d.repeat ?? null,
+    projectId: d.projectId ?? null,
+  }
+}
+
+/** 附件说明：图片按顺序编号（会随请求发图），文档只给文件名并明确“没读过内容” */
+function buildAttachmentPrompt(ctx: SpeechContext): string[] {
+  const all = ctx.attachments ?? []
+  if (!all.length) return ['', '（这条任务没有附件）']
+  const imageAtts = all.filter((a) => (a.type || '').startsWith('image/'))
+  const docAtts = all.filter((a) => !(a.type || '').startsWith('image/'))
+  const readable = ctx.images ?? []
+  const lines = ['', '这条任务的附件：']
+  if (readable.length) {
+    lines.push(`图片 ${readable.length} 张（已随本消息按顺序发给你，可以直接看图）：`)
+    readable.forEach((img, i) => lines.push(`  第 ${i + 1} 张：《${img.name}》`))
+  }
+  const unreadable = Math.max(0, imageAtts.length - readable.length)
+  if (unreadable) {
+    lines.push(
+      `另有 ${unreadable} 张图片没有发给模型（超过单次张数上限，或格式读不出来），不要臆测它们的内容。`,
+    )
+  }
+  if (docAtts.length) {
+    lines.push('其它附件（只给了文件名，内容没有被读取，绝对不要假装看过里面的内容）：')
+    docAtts.forEach((d) => lines.push(`  《${d.name}》`))
+  }
+  return lines
+}
+
+/** 同一弹窗内的历史回合：用户意见 + 该轮结果，用于理解“刚才/那个/别动”这类指代 */
+function buildHistoryPrompt(history: RefineRound[]): string[] {
+  if (!history.length) return []
+  const lines = ['', '本次对话的历史（同一个弹窗里之前几轮“再改改”）：']
+  history.forEach((h, i) => {
+    const ins = h.instruction.trim()
+    lines.push(`第 ${i + 1} 轮｜用户：${ins || '（没有补充意见，纯重排）'}`)
+    lines.push(`  这一轮的结果：${JSON.stringify(snapshotDraft(h.draft))}`)
+  })
+  lines.push('历史只用于理解指代；它与“当前表单”冲突时，一律以当前表单为准。')
+  return lines
+}
+
 /** 再改改的补充说明（在通用提示词后追加） */
-function buildRefinePrompt(base: TaskDraft, transcript: string): string {
+function buildRefinePrompt(base: TaskDraft, transcript: string, ctx: SpeechContext): string {
   const lines = [
+    '',
     '',
     '这次不是新建，而是「在已填好的表单上继续调整」。请以下面这份“当前表单”为基准：',
     ' - 非空字段不要推翻，最多把名称/描述润色得更顺；用户主动清空的字段不要自作主张补回来；',
@@ -246,20 +326,12 @@ function buildRefinePrompt(base: TaskDraft, transcript: string): string {
     ' - 你无法判断的字段一律返回 null，表示保持原样；确实要清空某个字段时返回空字符串 ""。',
     '',
     '当前表单（JSON）：',
-    JSON.stringify(
-      {
-        name: base.name ?? '',
-        description: base.description ?? '',
-        start: base.start ?? '',
-        end: base.end ?? '',
-        reminder: base.reminder ?? '',
-        repeat: base.repeat ?? null,
-        projectId: base.projectId ?? null,
-      },
-      null,
-      0,
-    ),
+    JSON.stringify(snapshotDraft(base), null, 0),
     transcript ? `最初的原话：「${transcript}」` : '（这次任务不是语音创建的，没有最初原话）',
+    ...buildAttachmentPrompt(ctx),
+    ...buildHistoryPrompt(ctx.history ?? []),
+    '',
+    '最后再强调一次：当前表单是唯一事实来源；历史与附件只用来理解用户这句话在说什么。',
   ]
   return lines.join('\n')
 }
@@ -341,15 +413,16 @@ export function finalizeDraft(intent: RawIntent, ctx: SpeechContext): TaskDraft 
 async function runIntent(
   creds: CredFields,
   system: string,
-  userText: string,
+  parts: ContentPart[],
+  timeoutMs = 30_000,
 ): Promise<{ intent: RawIntent }> {
   const res = await aiChat(creds, {
     system,
-    parts: [{ type: 'text', text: userText }],
+    parts,
     // 结构化抽取用低温度；预算给够是因为思考型模型会先花在 reasoning 上
     temperature: 0.1,
     maxTokens: 1600,
-    timeoutMs: 30_000,
+    timeoutMs,
   })
   const json = extractJson(res.text)
   if (!json || typeof json !== 'object') {
@@ -403,7 +476,7 @@ export async function parseTaskFromSpeech(
   const today = ctx.today ?? todayKey()
   const nowClock = ctx.nowClock ?? nowIso().slice(11, 16)
   const system = buildSystemPrompt(ctx, today, nowClock)
-  const { intent } = await runIntent(creds, system, `用户说：「${text}」`)
+  const { intent } = await runIntent(creds, system, [{ type: 'text', text: `用户说：「${text}」` }])
   const draft = finalizeDraft(intent, { ...ctx, today, nowClock, transcript: text })
   // 标题单独再起一次：解析提示词里虽有取名规则，但它同时背着时间/重复/分类的活，
   // 名字质量不如专用起名函数稳定；这里用「AI 自动起名」同一份提示词兜底，
@@ -412,7 +485,7 @@ export async function parseTaskFromSpeech(
   return draft
 }
 
-/** AI 再改改：当前表单 + 最初原话 +（可选）一句修改意见 → 新草稿 */
+/** AI 再改改：当前表单 + 图片 + 最初原话 + 历史 +（可选）一句修改意见 → 新草稿 */
 export async function refineTaskDraft(
   creds: CredFields,
   base: TaskDraft,
@@ -422,11 +495,15 @@ export async function refineTaskDraft(
   const today = ctx.today ?? todayKey()
   const nowClock = ctx.nowClock ?? nowIso().slice(11, 16)
   const transcript = (ctx.transcript ?? base.transcript ?? '').trim()
-  const system = buildSystemPrompt(ctx, today, nowClock) + buildRefinePrompt(base, transcript)
+  const system = buildSystemPrompt(ctx, today, nowClock) + buildRefinePrompt(base, transcript, ctx)
   const instructionText = instruction?.trim() ?? ''
   const ask = instructionText
     ? `用户的修改意见：「${instructionText}」\n请按这条意见调整当前表单。`
     : '用户没有补充意见，请按当前表单重排一版（让它更像一条完整的任务）。'
-  const { intent } = await runIntent(creds, system, ask)
+  // 图片跟在文字后面一起发：模型能“看到”附件里的图，再结合意见改表单
+  const parts: ContentPart[] = [{ type: 'text', text: ask }]
+  for (const img of ctx.images ?? []) parts.push({ type: 'image_url', image_url: { url: img.dataUrl } })
+  // 带图时给更长的超时：下载 + 视觉理解 + 生成都比纯文字慢
+  const { intent } = await runIntent(creds, system, parts, ctx.images?.length ? 60_000 : 30_000)
   return finalizeDraft(intent, { ...ctx, base, today, nowClock, transcript })
 }

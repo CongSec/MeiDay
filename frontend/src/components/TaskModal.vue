@@ -17,9 +17,10 @@ import { currentOrNextOccurrence, firstOccurrenceDate, isNewStyleRepeat, isRepea
 import { REPEAT_TYPES } from '@/types'
 import type { AttachmentMeta, RepeatRule, RepeatType, Subtask, Task, TaskDraft } from '@/types'
 import AppIcon from '@/components/AppIcon.vue'
-import { isAiConfigured } from '@/utils/aiTitle'
+import { isAiConfigured, AiTitleError } from '@/utils/aiTitle'
 import { getAiEnabledCache, scheduleTitleNaming } from '@/utils/aiNaming'
-import { refineTaskDraft, type SpeechContext } from '@/utils/aiTaskParse'
+import { refineTaskDraft, type RefineRound, type SpeechContext } from '@/utils/aiTaskParse'
+import { collectAttachmentImages } from '@/utils/attachmentImages'
 import { startVoiceCapture } from '@/composables/useVoiceInput'
 
 const props = defineProps<{
@@ -199,10 +200,13 @@ watch(
     if (!v) {
       recentImageOffers.value = []
       inflightUploads.value = []
+      refineHistory.value = []
       return
     }
     // 新会话：重置后台上传队列订阅（旧会话已由保存/取消清理，这里只换订阅）
     sessionUid.value = crypto.randomUUID()
+    // 每次打开都是新会话：改改历史不跨弹窗复用
+    refineHistory.value = []
     unsubUploads?.()
     unsubUploads = subscribeUploads(sessionUid.value, onBackgroundUpload)
     uploading.value = false
@@ -399,6 +403,8 @@ function draftFromForm(): TaskDraft {
  * 长按：先说一句修改意见，再按那句话改
  * 两条路径都不自动保存，只是把表单刷新成新一版。 */
 const refining = ref(false)
+/** 同一弹窗内的改改历史：只在内存里，关弹窗/切任务即清空（不落库、不跨设备） */
+const refineHistory = ref<RefineRound[]>([])
 /** 是否展示「AI 再改改」（子任务、胶囊编辑没有这个入口） */
 const canRefine = computed(() => !props.subtaskMode && !props.capsuleEdit)
 const REFINE_LONG_PRESS_MS = 450
@@ -469,20 +475,33 @@ async function runRefine(instruction: string): Promise<void> {
   err.value = ''
   try {
     const base = draftFromForm()
+    // 图片：把这条任务当前的图片附件（含本次新上传）下载压缩后真发给模型看；
+    // 文档类不读内容，只在提示词里报文件名（见 aiTaskParse 的附件说明）。
+    const images = await collectAttachmentImages(creds, attachments.value)
     const ctx: SpeechContext = {
       page: 'project', // 再改改时以当前表单为准，不额外给“今天”的默认值
       projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
       projectName: projects.projects.find((p) => p.id === projectId.value)?.name,
       transcript: props.initialDraft?.transcript,
       base,
+      attachments: attachments.value.map((a) => ({ ...a })),
+      images,
+      history: refineHistory.value.slice(),
     }
     const next = await refineTaskDraft(creds, base, ctx, instruction)
     applyDraftToForm(next)
+    // 记一轮历史：下一轮“再改改”才接得上“刚才那个/别动/再加一条”这类指代
+    refineHistory.value.push({ instruction: (instruction ?? '').trim(), draft: next })
     ui.toast(
       instruction ? '已按你说的改好了，检查一下再保存' : '已按当前内容重排一版，检查一下再保存',
     )
   } catch (e) {
-    const msg = (e as Error)?.message || 'AI 改改失败，稍后再试'
+    const cause = e as Error
+    // 发图被拒（模型不支持图片输入）时给一句能照做的提示，而不是干巴巴的 400 原文
+    const rejected = e instanceof AiTitleError && e.kind === 'model'
+    const msg = rejected
+      ? `当前 AI 模型不支持图片输入，请到设置页换一个支持看图的模型。详情：${cause.message}`
+      : cause?.message || 'AI 改改失败，稍后再试'
     err.value = msg
     ui.toast(msg, 'error')
   } finally {

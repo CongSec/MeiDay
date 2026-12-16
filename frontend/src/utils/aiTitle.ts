@@ -293,8 +293,12 @@ async function chatCompletion(
       throw fail(`AI 拒绝访问（${res.status}），请检查 API Key 是否正确`, 'auth', res.status)
     }
     if (res.status === 400) {
-      // 模型不支持图片输入、请求格式不对都会返回 400
-      throw fail(`AI 请求被拒绝（400）：${body.slice(0, 200)}`, 'model', res.status)
+      // 模型不支持图片输入、请求格式不对都会返回 400：文案里点明这一点，用户才知道该换模型
+      throw fail(
+        `AI 请求被拒绝（400）：可能是当前模型不支持图片输入，或请求格式有误。详情：${body.slice(0, 200)}`,
+        'model',
+        res.status,
+      )
     }
     throw fail(`AI 服务错误（${res.status}）：${body.slice(0, 200)}`, 'server', res.status)
   }

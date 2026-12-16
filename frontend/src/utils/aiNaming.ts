@@ -19,7 +19,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useTasksStore } from '@/stores/tasks'
 import { useUiStore } from '@/stores/ui'
 import type { CredFields, Task } from '@/types'
-import { downloadAttachment } from './attachments'
+import { collectAttachmentImages } from './attachmentImages'
 import {
   AI_LOG_DETAIL_MAX,
   buildAiNamingLogDetail,
@@ -30,7 +30,6 @@ import {
   AiTitleError,
   DEFAULT_AI_BASE_URL,
   aiModelName,
-  compressImageForAi,
   generateTaskTitle,
   isAiConfigured,
   mergeAiUsage,
@@ -117,54 +116,11 @@ function findTask(taskId: string): Task | undefined {
   return useTasksStore().all.find((t) => t.id === taskId)
 }
 
-/** 单张图片下载的超时：OSS 偶发卡住时不能把整个起名队列拖死 */
-const IMAGE_DOWNLOAD_TIMEOUT_MS = 15000
-/** 同时下载/压缩的图片数量：串行太慢（图上十几张会堵住后面的任务），并发太高又会挤占带宽 */
-const IMAGE_CONCURRENCY = 4
 /** 名字已生成但写回失败时的补写重试次数与间隔（多发生在同步追平/OSS 抖动时） */
 const APPLY_RETRY_TIMES = 2
 const APPLY_RETRY_DELAY_MS = 3000
 
-/** 收集任务里的图片，压缩成 data URL；单张失败/超时直接跳过（不让一张坏图毁掉整次起名） */
-async function collectImageDataUrls(creds: CredFields, task: Task): Promise<string[]> {
-  const images = (task.attachments ?? []).filter((a) => (a.type || '').startsWith('image/'))
-  if (!images.length) return []
-  const out: string[] = []
-  let cursor = 0
-  // 限量并发：保持顺序无关，只关心拿到尽可能多的图
-  const workers = Array.from({ length: Math.min(IMAGE_CONCURRENCY, images.length) }, async () => {
-    while (cursor < images.length) {
-      const meta = images[cursor]
-      cursor += 1
-      try {
-        const blob = await withTimeout(downloadAttachment(creds, meta), IMAGE_DOWNLOAD_TIMEOUT_MS)
-        const dataUrl = await compressImageForAi(blob)
-        if (dataUrl) out.push(dataUrl)
-      } catch {
-        /* 单张失败：跳过，继续处理下一张 */
-      }
-    }
-  })
-  await Promise.all(workers)
-  return out
-}
-
-/** 给 Promise 套一个超时：超时按失败处理（用于 OSS 下载这类可能挂住的调用） */
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('timeout')), ms)
-    promise.then(
-      (v) => {
-        clearTimeout(timer)
-        resolve(v)
-      },
-      (e) => {
-        clearTimeout(timer)
-        reject(e)
-      },
-    )
-  })
-}
+/** 图片素材（筛选 / 下载 / 压缩）统一走公共管线：见 utils/attachmentImages（与「AI 再改改」共用） */
 
 /** 把生成的名字安全写回任务；写回前重新读取，绝不覆盖用户已经填上的名字 */
 async function applyGeneratedTitle(taskId: string, title: string): Promise<boolean> {
@@ -210,7 +166,7 @@ async function runOne(taskId: string): Promise<boolean> {
   let imageDataUrls: string[] = []
   const description = (task.description ?? '').trim()
   if (!description) {
-    imageDataUrls = await collectImageDataUrls(creds, task)
+    imageDataUrls = (await collectAttachmentImages(creds, task.attachments)).map((i) => i.dataUrl)
     if (!imageDataUrls.length) {
       // 有附件但没一张读得出来（HEIC 之类、或 OSS 取不到）：记一条，方便排查「为什么没名字」
       if ((task.attachments ?? []).length > 0) {
