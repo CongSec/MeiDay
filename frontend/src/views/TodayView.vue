@@ -19,7 +19,7 @@ import type { Subtask, Task, TaskDraft } from '@/types'
 import { useNow } from '@/composables/useNow'
 import { taskCompleteFeedback, vibrateSubtaskComplete } from '@/utils/taskFeedback'
 import { cancelVoiceCapture, commitVoiceCapture } from '@/composables/useVoiceInput'
-import { parseTaskFromSpeech } from '@/utils/aiTaskParse'
+import { createAiCallStats, logAiTaskUsage, parseTaskFromSpeech } from '@/utils/aiTaskParse'
 
 const auth = useAuthStore()
 const projects = useProjectsStore()
@@ -268,15 +268,24 @@ function openVoiceNew() {
         /* 项目没加载出来也能建，只是分类会落到默认 */
       })
       let draft: TaskDraft
+      // 统计本次语音新建的请求次数/耗时/token：无论成败都写一条「AI 解析」日志（用户日志页可见）
+      const stats = createAiCallStats(0)
       try {
-        draft = await parseTaskFromSpeech(creds, text, {
-          page: 'today',
-          projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
-        })
+        draft = await parseTaskFromSpeech(
+          creds,
+          text,
+          {
+            page: 'today',
+            projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
+          },
+          stats,
+        )
       } catch (e) {
         // 解析失败：保留原话，别让用户白说一遍
         draft = { description: text, transcript: text }
         ui.toast((e as Error)?.message || '智能解析失败，原话已保留在描述里', 'error')
+      } finally {
+        logAiTaskUsage(creds, 'AI 解析', '今日页语音新建', stats)
       }
       openNewWithDraft(draft)
     },

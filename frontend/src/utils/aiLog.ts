@@ -56,6 +56,45 @@ export function hostOf(baseUrl: string | undefined, fallbackBaseUrl: string): st
   }
 }
 
+/** 一次「AI 解析 / AI 改改」操作的日志素材（同样不含任何任务内容原文）。
+ *  注意：一次操作里可能发多次请求（语音新建 = 解析 + 补标题），这里的数值是合并后的。 */
+export interface AiTaskLogInfo {
+  /** 场景入口，如「今日页语音新建」「弹窗长按语音改」（不含用户说的内容） */
+  scene: string
+  model: string
+  /** 服务地址的域名部分（不写完整 URL，避免日志里出现多余敏感串） */
+  host: string
+  /** 本次操作所有请求耗时之和 */
+  elapsedMs: number
+  usage: AiUsage | null
+  /** 实际发出的请求次数 */
+  calls: number
+  okCalls: number
+  failedCalls: number
+  /** 本次操作送出的图片张数（只记数量，不记文件名） */
+  imageCount: number
+  /** 失败原因短语（如「解析：请求超时」），用于区分部分成功 */
+  failures: string[]
+}
+
+/** 拼出「AI 解析 / AI 改改」日志的详情文本（纯函数，便于单测）。 */
+export function buildAiTaskLogDetail(info: AiTaskLogInfo): string {
+  const seconds = info.elapsedMs > 0 ? `${(info.elapsedMs / 1000).toFixed(1)}s` : '-'
+  const outcome =
+    info.okCalls === 0 ? '失败' : info.failedCalls > 0 ? '部分成功' : '成功'
+  const parts = [
+    `场景：${info.scene}`,
+    `模型：${info.model}`,
+    `地址：${info.host}`,
+    `请求 ${info.calls} 次（成功 ${info.okCalls} / 失败 ${info.failedCalls}）`,
+    `耗时 ${seconds}`,
+    info.imageCount ? `图片 ${info.imageCount} 张` : '',
+    `tokens：${formatAiUsage(info.usage)}`,
+    `结果：${outcome}${info.failures.length ? `（${info.failures.join('；')}）` : ''}`,
+  ]
+  return parts.filter(Boolean).join('｜')
+}
+
 /** 失败原因转成日志里可读的短语 */
 export function kindLabel(kind: AiTitleError['kind'] | undefined): string {
   switch (kind) {

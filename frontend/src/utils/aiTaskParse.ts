@@ -19,11 +19,17 @@ import type { AttachmentMeta, CredFields, Project, RepeatDraft, RepeatType, Task
 import {
   aiChat,
   AiTitleError,
+  DEFAULT_AI_BASE_URL,
+  aiModelName,
   cleanAiTitle,
   generateTaskTitle,
   isAiConfigured,
+  mergeAiUsage,
+  type AiUsage,
   type ContentPart,
 } from './aiTitle'
+import { AI_LOG_DETAIL_MAX, buildAiTaskLogDetail, hostOf, kindLabel } from './aiLog'
+import { logAudit, safeDetail } from './audit'
 import { dateKeyOf, nowIso, todayKey } from './time'
 
 /** 提示词里描述任务发生页面的上下文 */
@@ -55,6 +61,76 @@ export interface RefineRound {
   /** 用户这一轮的修改意见；空串表示短按的「纯重排」 */
   instruction: string
   draft: TaskDraft
+}
+
+/** 一次「AI 解析 / AI 改改」操作的累计用量（不含任何任务内容，只记规模与花费）。
+ *  一次语音新建会打两次模型（解析 + 补标题），这里把两次合并成一份，供上层写【一条】日志。 */
+export interface AiCallStats {
+  /** 实际发出的请求次数 */
+  calls: number
+  okCalls: number
+  failedCalls: number
+  /** 所有请求耗时之和（毫秒） */
+  elapsedMs: number
+  usage: AiUsage | null
+  /** 本次操作送出的图片张数（只记数量） */
+  images: number
+  /** 失败原因短语，如「解析：请求超时」 */
+  failures: string[]
+}
+
+/** 新建一份空的统计；images 由调用方按本次实际送出的图片张数传入 */
+export function createAiCallStats(images = 0): AiCallStats {
+  return { calls: 0, okCalls: 0, failedCalls: 0, elapsedMs: 0, usage: null, images, failures: [] }
+}
+
+/** 记一次成功请求：累加耗时与用量 */
+function recordOk(stats: AiCallStats | undefined, usage: AiUsage | null, elapsedMs: number): void {
+  if (!stats) return
+  stats.okCalls += 1
+  stats.elapsedMs += Math.max(0, elapsedMs)
+  stats.usage = mergeAiUsage(stats.usage, usage)
+}
+
+/** 记一次失败请求：累加耗时与已花掉的用量（失败也可能是「模型答了但内容不可用」） */
+function recordFail(stats: AiCallStats | undefined, step: string, e: unknown, elapsedMs: number): void {
+  if (!stats) return
+  stats.failedCalls += 1
+  const err = e as AiTitleError
+  stats.elapsedMs += Math.max(0, err?.elapsedMs ?? elapsedMs)
+  if (err?.usage) stats.usage = mergeAiUsage(stats.usage, err.usage)
+  stats.failures.push(`${step}：${kindLabel(err?.kind)}`)
+}
+
+/** 把一次操作的用量写进审计日志（用户在自己的「操作日志」页面可见）。
+ *
+ *  隐私红线：只写模型/域名/耗时/请求次数/token/图片张数/结果，绝不写原话、任务名、描述或文件名。
+ *  没有发出任何请求时（例如未配置 Key、录音为空）不写，避免噪音。 */
+export function logAiTaskUsage(
+  creds: CredFields,
+  action: 'AI 解析' | 'AI 改改',
+  scene: string,
+  stats: AiCallStats | undefined,
+): void {
+  if (!stats || stats.calls === 0) return
+  logAudit(
+    action,
+    safeDetail(
+      buildAiTaskLogDetail({
+        scene,
+        model: aiModelName(creds),
+        host: hostOf(creds.aiBaseUrl, DEFAULT_AI_BASE_URL),
+        elapsedMs: stats.elapsedMs,
+        usage: stats.usage,
+        calls: stats.calls,
+        okCalls: stats.okCalls,
+        failedCalls: stats.failedCalls,
+        imageCount: stats.images,
+        failures: stats.failures,
+      }),
+      AI_LOG_DETAIL_MAX,
+    ),
+  )
 }
 
 const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
@@ -409,23 +485,43 @@ export function finalizeDraft(intent: RawIntent, ctx: SpeechContext): TaskDraft 
   return draft
 }
 
-/** 调模型抽取语义零件（内部用，失败抛错误由上层提示） */
+/** 调模型抽取语义零件（内部用，失败抛错误由上层提示）。
+ *  stats 用于把「这一次操作」的请求次数/耗时/token 累计起来，最后由调用方写一条日志。 */
 async function runIntent(
   creds: CredFields,
   system: string,
   parts: ContentPart[],
   timeoutMs = 30_000,
+  stats?: AiCallStats,
+  step = '解析',
 ): Promise<{ intent: RawIntent }> {
-  const res = await aiChat(creds, {
-    system,
-    parts,
-    // 结构化抽取用低温度；预算给够是因为思考型模型会先花在 reasoning 上
-    temperature: 0.1,
-    maxTokens: 1600,
-    timeoutMs,
-  })
+  // 没配置 Key 时直接报错、且不计入「请求次数」：根本没有发出去，日志里不该算一次请求
+  if (!isAiConfigured(creds)) throw new AiTitleError('未配置 AI Key', 'auth')
+  if (stats) stats.calls += 1
+  const startedAt = Date.now()
+  let res: Awaited<ReturnType<typeof aiChat>>
+  try {
+    res = await aiChat(creds, {
+      system,
+      parts,
+      // 结构化抽取用低温度；预算给够是因为思考型模型会先花在 reasoning 上
+      temperature: 0.1,
+      maxTokens: 1600,
+      timeoutMs,
+    })
+  } catch (e) {
+    recordFail(stats, step, e, Date.now() - startedAt)
+    throw e
+  }
+  recordOk(stats, res.usage, res.elapsedMs)
   const json = extractJson(res.text)
   if (!json || typeof json !== 'object') {
+    // 模型答了但没给出可用 JSON：token 已经花掉，按失败记（成功计数要退回去）
+    if (stats) {
+      stats.okCalls -= 1
+      stats.failedCalls += 1
+      stats.failures.push(`${step}：返回内容不可用`)
+    }
     throw new AiTitleError('任务解析失败：模型没有返回可用的 JSON', 'server')
   }
   return { intent: json as RawIntent }
@@ -453,35 +549,52 @@ const VOICE_TITLE_PROMPT =
   '「周六晚b站直播公告：需要简历修改，提前发我打码后的简历，可连麦聊。」→「看直播修改简历」。'
 
 /** 用描述生成一个「和现有 AI 起名一致」的标题：复用列表页那套起名函数，但换成语音专用的短名提示词。
- *  失败（Key 无效、模型不支持、网络抖动）一律静默回退到解析出的名字。 */
-async function polishName(creds: CredFields, description: string, fallback: string): Promise<string> {
+ *  失败（Key 无效、模型不支持、网络抖动）一律静默回退到解析出的名字；失败也计入 stats。 */
+async function polishName(
+  creds: CredFields,
+  description: string,
+  fallback: string,
+  stats?: AiCallStats,
+): Promise<string> {
   const text = (description ?? '').trim()
   if (!text || !isAiConfigured(creds)) return fallback
+  if (stats) stats.calls += 1
+  const startedAt = Date.now()
   try {
     const r = await generateTaskTitle(creds, { description: text, imageDataUrls: [] }, { system: VOICE_TITLE_PROMPT })
+    recordOk(stats, r.usage, r.elapsedMs)
     return cleanAiTitle(r.title) || fallback
-  } catch {
+  } catch (e) {
+    recordFail(stats, '补标题', e, Date.now() - startedAt)
     return fallback
   }
 }
 
-/** 语音新建：一段话 → 任务草稿 */
+/** 语音新建：一段话 → 任务草稿（stats 可选：传入后会把本次两次请求的用量累计进去） */
 export async function parseTaskFromSpeech(
   creds: CredFields,
   transcript: string,
   ctx: SpeechContext,
+  stats?: AiCallStats,
 ): Promise<TaskDraft> {
   const text = (transcript ?? '').trim()
   if (!text) throw new AiTitleError('没有识别到内容', 'server')
   const today = ctx.today ?? todayKey()
   const nowClock = ctx.nowClock ?? nowIso().slice(11, 16)
   const system = buildSystemPrompt(ctx, today, nowClock)
-  const { intent } = await runIntent(creds, system, [{ type: 'text', text: `用户说：「${text}」` }])
+  const { intent } = await runIntent(
+    creds,
+    system,
+    [{ type: 'text', text: `用户说：「${text}」` }],
+    30_000,
+    stats,
+    '解析',
+  )
   const draft = finalizeDraft(intent, { ...ctx, today, nowClock, transcript: text })
   // 标题单独再起一次：解析提示词里虽有取名规则，但它同时背着时间/重复/分类的活，
   // 名字质量不如专用起名函数稳定；这里用「AI 自动起名」同一份提示词兜底，
   // 得到的标题与任务列表里自动补名的风格完全一致。
-  draft.name = await polishName(creds, draft.description || text, draft.name ?? '')
+  draft.name = await polishName(creds, draft.description || text, draft.name ?? '', stats)
   return draft
 }
 
@@ -491,6 +604,7 @@ export async function refineTaskDraft(
   base: TaskDraft,
   ctx: SpeechContext,
   instruction?: string,
+  stats?: AiCallStats,
 ): Promise<TaskDraft> {
   const today = ctx.today ?? todayKey()
   const nowClock = ctx.nowClock ?? nowIso().slice(11, 16)
@@ -504,6 +618,13 @@ export async function refineTaskDraft(
   const parts: ContentPart[] = [{ type: 'text', text: ask }]
   for (const img of ctx.images ?? []) parts.push({ type: 'image_url', image_url: { url: img.dataUrl } })
   // 带图时给更长的超时：下载 + 视觉理解 + 生成都比纯文字慢
-  const { intent } = await runIntent(creds, system, parts, ctx.images?.length ? 60_000 : 30_000)
+  const { intent } = await runIntent(
+    creds,
+    system,
+    parts,
+    ctx.images?.length ? 60_000 : 30_000,
+    stats,
+    '改改',
+  )
   return finalizeDraft(intent, { ...ctx, base, today, nowClock, transcript })
 }

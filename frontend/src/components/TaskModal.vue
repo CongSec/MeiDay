@@ -19,7 +19,13 @@ import type { AttachmentMeta, RepeatRule, RepeatType, Subtask, Task, TaskDraft }
 import AppIcon from '@/components/AppIcon.vue'
 import { isAiConfigured, AiTitleError } from '@/utils/aiTitle'
 import { getAiEnabledCache, scheduleTitleNaming } from '@/utils/aiNaming'
-import { refineTaskDraft, type RefineRound, type SpeechContext } from '@/utils/aiTaskParse'
+import {
+  createAiCallStats,
+  logAiTaskUsage,
+  refineTaskDraft,
+  type RefineRound,
+  type SpeechContext,
+} from '@/utils/aiTaskParse'
 import { collectAttachmentImages } from '@/utils/attachmentImages'
 import { startVoiceCapture } from '@/composables/useVoiceInput'
 
@@ -473,11 +479,15 @@ async function runRefine(instruction: string): Promise<void> {
   }
   refining.value = true
   err.value = ''
+  // 本次改改的统计：无论成败都写一条「AI 改改」日志（用户日志页可见，只记用量不记内容）
+  const stats = createAiCallStats(0)
+  const scene = instruction.trim() ? '弹窗长按语音改' : '弹窗短按重排'
   try {
     const base = draftFromForm()
     // 图片：把这条任务当前的图片附件（含本次新上传）下载压缩后真发给模型看；
     // 文档类不读内容，只在提示词里报文件名（见 aiTaskParse 的附件说明）。
     const images = await collectAttachmentImages(creds, attachments.value)
+    stats.images = images.length
     const ctx: SpeechContext = {
       page: 'project', // 再改改时以当前表单为准，不额外给“今天”的默认值
       projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
@@ -488,7 +498,7 @@ async function runRefine(instruction: string): Promise<void> {
       images,
       history: refineHistory.value.slice(),
     }
-    const next = await refineTaskDraft(creds, base, ctx, instruction)
+    const next = await refineTaskDraft(creds, base, ctx, instruction, stats)
     applyDraftToForm(next)
     // 记一轮历史：下一轮“再改改”才接得上“刚才那个/别动/再加一条”这类指代
     refineHistory.value.push({ instruction: (instruction ?? '').trim(), draft: next })
@@ -505,6 +515,7 @@ async function runRefine(instruction: string): Promise<void> {
     err.value = msg
     ui.toast(msg, 'error')
   } finally {
+    logAiTaskUsage(creds, 'AI 改改', scene, stats)
     refining.value = false
     clearRefineHold()
   }

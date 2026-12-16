@@ -14,7 +14,7 @@ import ProjectModal from '@/components/ProjectModal.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { addMonthsKey } from '@/utils/time'
 import { cancelVoiceCapture, commitVoiceCapture } from '@/composables/useVoiceInput'
-import { parseTaskFromSpeech } from '@/utils/aiTaskParse'
+import { createAiCallStats, logAiTaskUsage, parseTaskFromSpeech } from '@/utils/aiTaskParse'
 import { collectFutureVisibleTasks, isProjectTaskActiveToday } from '@/utils/todayFilter'
 import AppIcon from '@/components/AppIcon.vue'
 import CloudStatus from '@/components/CloudStatus.vue'
@@ -252,17 +252,26 @@ function openVoiceNew() {
         /* 项目加载失败也能建，只是分类落到默认 */
       })
       let draft: TaskDraft
+      // 统计本次语音新建的请求次数/耗时/token：无论成败都写一条「AI 解析」日志（用户日志页可见）
+      const stats = createAiCallStats(0)
       try {
-        draft = await parseTaskFromSpeech(creds, text, {
-          page: 'project',
-          projectName: project.value?.name,
-          projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
-        })
+        draft = await parseTaskFromSpeech(
+          creds,
+          text,
+          {
+            page: 'project',
+            projectName: project.value?.name,
+            projects: projects.projects.map((p) => ({ id: p.id, name: p.name })),
+          },
+          stats,
+        )
         // 项目页兜底：模型没挑出项目时，落到当前项目（而不是列表第一个）
         if (!draft.projectId && project.value) draft.projectId = project.value.id
       } catch (e) {
         draft = { description: text, transcript: text, projectId: project.value?.id }
         ui.toast((e as Error)?.message || '智能解析失败，原话已保留在描述里', 'error')
+      } finally {
+        logAiTaskUsage(creds, 'AI 解析', '项目页语音新建', stats)
       }
       openNewWithDraft(draft)
     },
