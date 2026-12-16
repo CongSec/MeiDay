@@ -388,8 +388,7 @@ async function finishRecording(): Promise<void> {
       'AI 语音识别',
       safeDetail(
         [
-          // 只记「按哪种接口格式发的请求」，不做服务商猜测（地址字段已说明打到哪）
-          `接口形态：${cfg.shape}`,
+          // 只记事实：实际请求的地址、音频时长、耗时、识别字数；不猜服务商、不记接口形态
           `地址：${hostOf(cfg.endpoint, '')}`,
           `音频 ${(audio.durationMs / 1000).toFixed(1)}s`,
           `耗时 ${(elapsedMs / 1000).toFixed(1)}s`,
