@@ -225,6 +225,19 @@ export interface RepeatDraft {
   dates?: string[]
 }
 
+/** 子任务草稿：所有字段都是「用户说到的才有」，没说到一律不填。
+ *  时间是「表单本地值」（datetime-local 字符串）；子任务不支持重复。 */
+export interface SubtaskDraft {
+  name?: string
+  description?: string
+  /** 开始时间：YYYY-MM-DDTHH:MM */
+  start?: string
+  /** 截止时间：YYYY-MM-DDTHH:MM */
+  end?: string
+  /** 提醒时间：YYYY-MM-DDTHH:MM（子任务没有重复规则，提醒恒为完整时间） */
+  reminder?: string
+}
+
 /** 语音解析出来的任务草稿：全部是「表单本地值」（datetime-local 字符串），
  *  空字符串/undefined 表示「用户没提到、不要填」。 */
 export interface TaskDraft {
@@ -239,6 +252,9 @@ export interface TaskDraft {
   repeat?: RepeatDraft | null
   /** 命中的项目 id（只会在现有项目里挑；挑不出来为 undefined，交给弹窗默认值） */
   projectId?: string
+  /** 子任务草稿：模型只在用户原话明确说出「子任务」时才给。
+   *  undefined = 没给（「AI 再改改」时表示保持现有子任务不变）；[] = 明确没有子任务 */
+  subtasks?: SubtaskDraft[]
   /** 最初的识别原文（供「AI 再改改」作为上下文；不写进任务） */
   transcript?: string
 }

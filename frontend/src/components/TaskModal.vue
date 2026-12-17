@@ -3,7 +3,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useProjectsStore } from '@/stores/projects'
 import { useAuthStore } from '@/stores/auth'
 import { useTasksStore } from '@/stores/tasks'
-import { dateKeyOf, fromLocalInput, nowIso, toLocalInput, todayKey } from '@/utils/time'
+import { dateKeyOf, fromLocalInput, nowIso, taskTimeAnchor, toLocalInput, todayKey } from '@/utils/time'
 import { useUiStore } from '@/stores/ui'
 import { deleteAttachments, downloadAttachment, formatSize, isPreviewable, ossFileName } from '@/utils/attachments'
 import { base64ToFile, imageFileName, imageFingerprint, MAX_SHOWN_IMAGES, readRecentImages, type RecentImageData } from '@/utils/recentImages'
@@ -15,7 +15,7 @@ import { saveBlobToDevice } from '@/utils/saveBlob'
 import { ensureLegalCalendar } from '@/utils/legalWorkday'
 import { currentOrNextOccurrence, firstOccurrenceDate, isNewStyleRepeat, isRepeatDay, repeatShapeEquals } from '@/utils/repeat'
 import { REPEAT_TYPES } from '@/types'
-import type { AttachmentMeta, RepeatRule, RepeatType, Subtask, Task, TaskDraft } from '@/types'
+import type { AttachmentMeta, RepeatRule, RepeatType, Subtask, SubtaskDraft, Task, TaskDraft } from '@/types'
 import AppIcon from '@/components/AppIcon.vue'
 import { isAiConfigured, AiTitleError } from '@/utils/aiTitle'
 import { getAiEnabledCache, scheduleTitleNaming } from '@/utils/aiNaming'
@@ -329,7 +329,7 @@ function cleanupNewUploads() {
 
 /** 把语音草稿铺进表单：只覆盖草稿里明确给了的字段，其余保持上面的默认值。
  *  重复规则要先铺（提醒输入框的类型/时分截断依赖 repeatEnabled），提醒最后铺。 */
-function applyDraftToForm(d: TaskDraft): void {
+function applyDraftToForm(d: TaskDraft, opts?: { allowSubtaskRemoval?: boolean }): void {
   if (d.name !== undefined) name.value = d.name
   if (d.description !== undefined) description.value = d.description
   if (d.start !== undefined) start.value = d.start
@@ -361,6 +361,87 @@ function applyDraftToForm(d: TaskDraft): void {
       ? d.reminder.slice(11, 16)
       : d.reminder
   }
+  // 子任务：undefined = 草稿没提（保持面板原样）；给了数组才覆盖/增删
+  if (d.subtasks !== undefined) applySubtaskDraft(d.subtasks, !!opts?.allowSubtaskRemoval)
+}
+
+/** 子任务条数/名单条上限：与解析层保持一致，避免两边口径分叉 */
+const SUBTASK_MAX = 20
+const SUBTASK_NAME_MAX = 24
+const SUBTASK_DESC_MAX = 5000
+
+/** 「再改改」里出现这些字眼，才允许真的移除草稿没列出的旧子任务；
+ *  否则一律保留——防止模型漏列，把用户手动整理好的子任务弄丢。 */
+const SUBTASK_REMOVE_WORD = /删|去掉|移除|不要|取消|改成|换成|改名|改叫|别要/
+
+/** 子任务行上的时间小字：有提醒或开始就显示一个易懂的时间（当天只显示时:分，跨天带月-日）。
+ *  AI 按你的话给子任务填了时间时，这里能直接看见，不用点进编辑才知道。 */
+function subtaskTimeHint(s: Subtask): string {
+  const iso = taskTimeAnchor({ reminderTime: s.reminderTime, startTime: s.startTime })
+  if (!iso) return ''
+  const d = iso.slice(0, 10)
+  const hm = iso.slice(11, 16)
+  const today = todayKey()
+  if (d === today) return hm
+  return `${d.slice(0, 4) === today.slice(0, 4) ? d.slice(5, 10) : d} ${hm}`
+}
+
+/** 这一轮修改意见是否包含「删/改」语义（决定要不要真的移除旧子任务） */
+function likelySubtaskRemoval(instruction: string): boolean {
+  return SUBTASK_REMOVE_WORD.test(instruction ?? '')
+}
+
+/** 由子任务草稿造出一条可保存的子任务：
+ *  认领到旧条目（old）时沿用它的 id/附件/勾选状态/创建时间；
+ *  草稿里没给的字段沿用旧值（新条目则留空），保证「只覆盖用户说到的」这条原则一致。 */
+function buildSubtaskFromDraft(d: SubtaskDraft, old: Subtask | null, now: string): Subtask {
+  const name = (d.name ?? '').trim().slice(0, SUBTASK_NAME_MAX)
+  return {
+    id: old?.id ?? crypto.randomUUID(),
+    name,
+    description:
+      d.description !== undefined ? d.description.slice(0, SUBTASK_DESC_MAX) : (old?.description ?? ''),
+    startTime: d.start !== undefined ? fromLocalInput(d.start) : (old?.startTime ?? ''),
+    endTime: d.end !== undefined ? fromLocalInput(d.end) : (old?.endTime ?? ''),
+    reminderTime: d.reminder !== undefined ? (fromLocalInput(d.reminder) || null) : (old?.reminderTime ?? null),
+    completed: old?.completed ?? false,
+    sort: old?.sort,
+    createdAt: old?.createdAt ?? now,
+    updatedAt: now,
+    attachments: old ? [...(old.attachments ?? [])] : [],
+  }
+}
+
+/** 把草稿里的子任务落到弹窗的子任务面板：
+ *  - 按名字（去空白后）认领已有那条，沿用 id/附件/勾选状态，避免「再改改」把附件和完成状态弄丢；
+ *  - 认领不到的算新增，追加到末尾；
+ *  - 草稿里没出现的旧子任务：只有这一轮明确说了删/改才移除，否则原样保留（防模型漏列）。 */
+function applySubtaskDraft(list: SubtaskDraft[], allowRemove: boolean): void {
+  const now = nowIso()
+  const prev = capsuleSubs.value
+  // 每条草稿先按名字排进队列：同名子任务可能不止一条，按出现顺序一条条认领
+  const queues = new Map<string, SubtaskDraft[]>()
+  for (const d of list.slice(0, SUBTASK_MAX)) {
+    const n = (d.name ?? '').trim()
+    if (!n) continue // 没名字的不要
+    const q = queues.get(n) ?? []
+    q.push(d)
+    queues.set(n, q)
+  }
+  const next: Subtask[] = []
+  for (const old of prev) {
+    const q = queues.get((old.name ?? '').trim())
+    const hit = q && q.length ? q.shift() : undefined
+    if (hit) next.push(buildSubtaskFromDraft(hit, old, now))
+    else if (!allowRemove) next.push(old) // 没提到删除 → 旧的留着
+  }
+  // 剩下没认领的是新增，接在末尾
+  for (const [, q] of queues) {
+    for (const d of q) next.push(buildSubtaskFromDraft(d, null, now))
+  }
+  capsuleSubs.value = next
+  // 面板里正在编辑的那条可能已被换掉/删除，直接退出编辑态，避免下标指错
+  capsuleSubEditIndex.value = null
 }
 
 /** 把当前表单读成一份草稿：给「AI 再改改」作为重排基准 */
@@ -400,6 +481,14 @@ function draftFromForm(): TaskDraft {
         }
       : null,
     projectId: projectId.value || undefined,
+    // 当前面板里的子任务也交给模型当基准：它才知道「再加一个」加在哪、哪些不能动
+    subtasks: capsuleSubs.value.map((s) => ({
+      name: s.name,
+      description: s.description || undefined,
+      start: toLocalInput(s.startTime) || undefined,
+      end: toLocalInput(s.endTime) || undefined,
+      reminder: toLocalInput(s.reminderTime) || undefined,
+    })),
     transcript: props.initialDraft?.transcript,
   }
 }
@@ -499,7 +588,8 @@ async function runRefine(instruction: string): Promise<void> {
       history: refineHistory.value.slice(),
     }
     const next = await refineTaskDraft(creds, base, ctx, instruction, stats)
-    applyDraftToForm(next)
+    // 子任务是否允许真的删除，只由这一轮的话决定（说了删/改才移除，没说就保留旧的）
+    applyDraftToForm(next, { allowSubtaskRemoval: likelySubtaskRemoval(instruction) })
     // 记一轮历史：下一轮“再改改”才接得上“刚才那个/别动/再加一条”这类指代
     refineHistory.value.push({ instruction: (instruction ?? '').trim(), draft: next })
     ui.toast(
@@ -1342,6 +1432,10 @@ onUnmounted(() => {
               >
                 {{ s.name || '（未命名子任务）' }}
               </button>
+              <span
+                v-if="subtaskTimeHint(s)"
+                class="shrink-0 text-[11px] text-slate-400"
+              >{{ subtaskTimeHint(s) }}</span>
               <span
                 v-if="(s.attachments?.length ?? 0) > 0"
                 class="shrink-0 text-[11px] text-brand/70 inline-flex items-center gap-0.5"

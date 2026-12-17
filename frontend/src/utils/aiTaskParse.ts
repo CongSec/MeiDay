@@ -15,7 +15,7 @@
  *  - 提醒 = 用户说的那个时刻（说了提前 N 分钟就往前推 N）
  */
 
-import type { AttachmentMeta, CredFields, Project, RepeatDraft, RepeatType, TaskDraft } from '@/types'
+import type { AttachmentMeta, CredFields, Project, RepeatDraft, RepeatType, SubtaskDraft, TaskDraft } from '@/types'
 import {
   aiChat,
   AiTitleError,
@@ -139,6 +139,10 @@ const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五
 const NAME_MAX_CHARS = 12
 /** 描述长度上限：与 TaskModal 的 textarea maxlength 一致 */
 const DESC_MAX_CHARS = 5000
+/** 子任务条数上限：防止模型一次拆出一大堆，弹窗里也没法核对 */
+const SUBTASK_MAX = 20
+/** 子任务名单条上限：比主任务短名宽松一点，要能写清「要做的一件事」 */
+const SUBTASK_NAME_MAX = 24
 
 /** 从模型输出里抠 JSON：兼容 ```json 围栏、前后废话、以及只给一段对象的情况 */
 export function extractJson(text: string): unknown {
@@ -270,6 +274,7 @@ interface RawIntent {
   reminder?: unknown
   repeat?: unknown
   projectId?: unknown
+  subtasks?: unknown
 }
 
 /** 组装发给模型的系统提示词（新建与再改改共用绝大部分规则） */
@@ -305,7 +310,8 @@ function buildSystemPrompt(ctx: SpeechContext, today: string, nowClock: string):
     '  "end": "本地完整时间 YYYY-MM-DDTHH:MM，或 null",',
     '  "reminder": "本地完整时间 YYYY-MM-DDTHH:MM，或 null；重复任务的提醒只给 HH:MM",',
     '  "repeat": "null 或 {type, interval, weekdays, monthDay, yearMonth, dates}",',
-    '  "projectId": "上面列表里的项目 id，或 null"',
+    '  "projectId": "上面列表里的项目 id，或 null",',
+    '  "subtasks": "子任务数组或 null；元素 {name, description, start, end, reminder}",',
     '}',
     '',
     '硬性规则：',
@@ -331,6 +337,13 @@ function buildSystemPrompt(ctx: SpeechContext, today: string, nowClock: string):
     '    多步任务取最终目的或最核心交付，不被顺序里的次要插曲带偏。',
     '14) name 不要带引号、不要带「任务名：」前缀、不要带句号。',
     '15) 只输出 JSON 本体：不要解释、不要 markdown 代码块。',
+    '16) 子任务：只有用户原话里明确说出「子任务」这个词，才允许输出 subtasks；',
+    '    用户只是按先后讲步骤（先…再…／拆成几项／分几步）却没说到「子任务」→ subtasks=null，绝不主动拆；',
+    '    用户说了「子任务」→ 每条 name 必须有（2~20 个汉字，写清一件要做的事）；',
+    '    description/start/end/reminder 只有用户说到才填，没说到的一律 null（不要自己补时间、不要补描述）；',
+    '    时间口径与主任务完全一致（完整本地时间，过去的时刻顺延到下一次）；子任务不支持重复；',
+    '    用户说了条数（如“三个子任务”）就严格按条数给，没说就按原话里的条目自然拆，最多 20 条；',
+    '    用户明确说“不要子任务／不用拆” → subtasks=[]（空数组表示确定没有）。',
     '',
     'name 的示范（原话 → 标题）：',
     '「今晚 9 点吃饭」→「吃饭」；「明天下午三点跟老王过一下方案」→「过方案」；',
@@ -349,6 +362,15 @@ function snapshotDraft(d: TaskDraft): Record<string, unknown> {
     reminder: d.reminder ?? '',
     repeat: d.repeat ?? null,
     projectId: d.projectId ?? null,
+    // 子任务也带进快照：再改改要给模型看「现在已经有哪些子任务、各自什么时间」，
+    // 否则它没法知道「再加一个」该加在哪、也没法保留没被要求删的旧项
+    subtasks: (d.subtasks ?? []).map((s) => ({
+      name: s.name ?? '',
+      description: (s.description ?? '').slice(0, 500),
+      start: s.start ?? '',
+      end: s.end ?? '',
+      reminder: s.reminder ?? '',
+    })),
   }
 }
 
@@ -399,6 +421,9 @@ function buildRefinePrompt(base: TaskDraft, transcript: string, ctx: SpeechConte
     ' - 非空字段不要推翻，最多把名称/描述润色得更顺；用户主动清空的字段不要自作主张补回来；',
     ' - 只有当前为空的字段，才可以用“最初的原话”补全；',
     ' - 如果用户这次说了一句修改意见，以修改意见为准（优先级最高）；',
+    ' - 子任务：只有用户这一轮提到「子任务」（新增/删除/改名/改时间）时才动 subtasks，且必须给出「完整的新清单」',
+    '   （用户没要求删的旧子任务要原样保留并列出、沿用原来的名字，不要顺手改写；顺序与原来一致）；',
+    '   这一轮没提子任务 → subtasks=null，表示原样不动；',
     ' - 你无法判断的字段一律返回 null，表示保持原样；确实要清空某个字段时返回空字符串 ""。',
     '',
     '当前表单（JSON）：',
@@ -410,6 +435,30 @@ function buildRefinePrompt(base: TaskDraft, transcript: string, ctx: SpeechConte
     '最后再强调一次：当前表单是唯一事实来源；历史与附件只用来理解用户这句话在说什么。',
   ]
   return lines.join('\n')
+}
+
+/** 归一子任务草稿：只收用户说到的字段，时间做与主任务同一套格式校验与自相矛盾拦截。
+ *  返回 undefined = 模型没给（保持现状/没有子任务）；返回数组 = 模型明确给了（可能为空）。 */
+function finalizeSubtasks(v: unknown): SubtaskDraft[] | undefined {
+  if (!Array.isArray(v)) return undefined
+  const out: SubtaskDraft[] = []
+  for (const item of v.slice(0, SUBTASK_MAX)) {
+    if (!item || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const name = asString(o.name)
+    if (!name) continue // 没名字的子任务没有意义，直接丢
+    const sub: SubtaskDraft = { name: name.slice(0, SUBTASK_NAME_MAX) }
+    const desc = asString(o.description)
+    if (desc) sub.description = desc.slice(0, DESC_MAX_CHARS)
+    const s = asLocalDateTime(o.start)
+    if (s) sub.start = s
+    const e = asLocalDateTime(o.end)
+    if (e && (!s || e >= s)) sub.end = e // 截止早于开始 → 不收（与主任务同一条拦截）
+    const r = asLocalDateTime(o.reminder)
+    if (r && (!sub.end || r <= sub.end)) sub.reminder = r // 提醒越过截止 → 不收
+    out.push(sub)
+  }
+  return out
 }
 
 /** 把模型给的语义零件，按产品规则落地成表单值 */
@@ -481,6 +530,11 @@ export function finalizeDraft(intent: RawIntent, ctx: SpeechContext): TaskDraft 
         : undefined
 
   const draft: TaskDraft = { name, description, start, end, reminder, repeat, projectId }
+  // ---- 子任务 ----
+  // 模型给了（哪怕是空数组）才写进草稿；没给 = 不碰（再改改时表示保持现有子任务不变）。
+  // 「只有用户说子任务才拆」这条由提示词负责（产品选择：不额外做本地硬拦）。
+  const parsedSubs = finalizeSubtasks(intent.subtasks)
+  if (parsedSubs !== undefined) draft.subtasks = parsedSubs
   if (ctx.transcript) draft.transcript = ctx.transcript
   return draft
 }
