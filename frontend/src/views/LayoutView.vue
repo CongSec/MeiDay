@@ -242,6 +242,9 @@ onUnmounted(() => {
   window.removeEventListener('st:announcements', onAnnouncementsEvent)
   // 离开主界面（登出/跳登录）即停止同步轮询
   stopSyncPoll()
+  // 别让还没触发的「长按判定 / 预热开麦」计时在页面卸载后把麦克风打开
+  clearFabHold()
+  clearFabPrearm()
 })
 
 onMounted(async () => {
@@ -386,12 +389,20 @@ async function onImported(list: Task[]) {
 }
 
 /** ---- 右下角悬浮加号：短按=普通新建，长按=语音新建 ----
- * 关键改动：手指按下就开麦（prearm），**不等长按判定**。
- * 安卓上「申请麦克风 → 真的开始收音」本身就有几十~几百毫秒的物理延迟，这段时间的声音
- * 事后补不回来；如果等 0.45 秒长按判定成立才去开麦，开头那一两个字必然丢。
- * 长按判定只决定「要不要把这次按下当成语音」（显示浮层、震动、进语音），不再决定开麦时机。
- * 短按松手时，这段刚开的麦克风直接丢弃——不上传、不保存，普通新建照常。 */
-const FAB_LONG_PRESS_MS = 300
+ * 开麦时机：**按住到「预热延迟」才开麦**，而不是按下就开。
+ *  - 为什么不能按下就开：getUserMedia 一成功，系统就把本应用当成「正在录音」
+ *    （iOS 会切音频会话、安卓会动音频焦点），正在播放的音乐会被压低或暂停。
+ *    短按只是普通新建，本来就不该碰麦克风——用户按一次加号，音乐就停一次，体验很差；
+ *  - 为什么不能等长按判定成立才开：安卓/WebView 上「申请麦克风 → 真的开始收音」有
+ *    几十~几百毫秒延迟，那段声音补不回来，开头一两个字会丢；
+ *  - 折中：普通点击（绝大多数 <150ms）在这段延迟内就松手了，麦克风完全不会被碰；
+ *    真的按住到 250ms 才预热，此时距长按判定（450ms）还有 200ms，
+ *    用户一般还没开口（还没看到胶囊/震动），开头基本不丢。
+ * 长按判定只决定「要不要把这次按下当成语音」（显示胶囊、震动、进语音），不决定开麦时机。
+ * 短按松手时，若预热已经开了麦，这段音频直接丢弃——不上传、不保存，普通新建照常。 */
+const FAB_PREWARM_DELAY_MS = 250
+const FAB_LONG_PRESS_MS = 450
+let fabPrearmTimer: number | undefined
 let fabHoldTimer: number | undefined
 let fabLongFired = false
 
@@ -405,10 +416,26 @@ function clearFabHold() {
   }
 }
 
+/** 撤掉「待预热」的计时：松手/取消后绝不能再在后台把麦克风打开 */
+function clearFabPrearm() {
+  if (fabPrearmTimer !== undefined) {
+    window.clearTimeout(fabPrearmTimer)
+    fabPrearmTimer = undefined
+  }
+  window.removeEventListener('pointerup', onFabWindowPointerUp)
+  window.removeEventListener('pointercancel', onFabWindowPointerUp)
+}
+
+/** 兜底：指针若在按钮外抬起（指针捕获失效、被系统手势接管等），也要撤掉预热计时 */
+function onFabWindowPointerUp() {
+  clearFabPrearm()
+}
+
 function onFabPointerDown(e: PointerEvent) {
   if (e.pointerType === 'mouse' && e.button !== 0) return
   fabLongFired = false
   clearFabHold()
+  clearFabPrearm()
   // 当前页面没注册语音入口（比如设置页）就什么都不做，别误触发
   if (!mobileActions.voiceNewTask) return
   // 把这根手指交给加号自己：手指稍微滑出按钮也不会被当成「离开」，长按判定不会丢
@@ -417,8 +444,17 @@ function onFabPointerDown(e: PointerEvent) {
   } catch {
     /* 个别环境不支持指针捕获，忽略 */
   }
-  // 先开麦：用户一开口它就在录，跟长按判定赛跑；顺带把起点高度交给它算「上滑取消」
-  prearmVoiceCapture(e.pointerId, e.clientY)
+  const pointerId = e.pointerId
+  const startY = e.clientY
+  // 先只计时、不动麦克风：短按在这之前就松手了，不该为一次普通新建去占用录音（会打断用户的音乐）
+  fabPrearmTimer = window.setTimeout(() => {
+    fabPrearmTimer = undefined
+    if (!mobileActions.voiceNewTask) return
+    // 顺带把起点高度交给语音层算「上滑取消」
+    prearmVoiceCapture(pointerId, startY)
+  }, FAB_PREWARM_DELAY_MS)
+  window.addEventListener('pointerup', onFabWindowPointerUp)
+  window.addEventListener('pointercancel', onFabWindowPointerUp)
   fabHoldTimer = window.setTimeout(() => {
     fabHoldTimer = undefined
     if (!mobileActions.voiceNewTask) return
@@ -428,9 +464,10 @@ function onFabPointerDown(e: PointerEvent) {
 }
 
 function onFabPointerUp() {
-  // 只负责撤销「还可能要长按」的计时；松手怎么处理由 useVoiceInput 的窗口级监听收尾
-  // （手指一旦上滑取消，落点未必还在按钮上，所以不能依赖这里）
+  // 撤销「还可能要长按」的计时与「待预热」的计时；已经开起来的麦克风怎么收尾由
+  // useVoiceInput 的窗口级监听负责（手指一旦上滑取消，落点未必还在按钮上，所以不能依赖这里）
   clearFabHold()
+  clearFabPrearm()
 }
 
 function onFabClick() {
