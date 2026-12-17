@@ -365,8 +365,9 @@ function applyDraftToForm(d: TaskDraft, opts?: { allowSubtaskRemoval?: boolean }
   if (d.subtasks !== undefined) applySubtaskDraft(d.subtasks, !!opts?.allowSubtaskRemoval)
 }
 
-/** 子任务条数/名单条上限：与解析层保持一致，避免两边口径分叉 */
-const SUBTASK_MAX = 20
+/** 子任务条数/名单条上限：与解析层保持一致，避免两边口径分叉。
+ *  「每隔 N 分钟排到某个时间」可能有几十条，上限给小了会把用户要的条目截掉。 */
+const SUBTASK_MAX = 60
 const SUBTASK_NAME_MAX = 24
 const SUBTASK_DESC_MAX = 5000
 
@@ -1609,4 +1610,3 @@ onUnmounted(() => {
   </div>
   <AttachmentPreviewModal :meta="previewMeta" @close="previewMeta = null" />
 </template>
-

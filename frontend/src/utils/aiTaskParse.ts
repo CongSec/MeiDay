@@ -77,11 +77,13 @@ export interface AiCallStats {
   images: number
   /** 失败原因短语，如「解析：请求超时」 */
   failures: string[]
+  /** 因为「回答不是可用 JSON」而额外发起返修的轮数（0 = 一次就成） */
+  retries: number
 }
 
 /** 新建一份空的统计；images 由调用方按本次实际送出的图片张数传入 */
 export function createAiCallStats(images = 0): AiCallStats {
-  return { calls: 0, okCalls: 0, failedCalls: 0, elapsedMs: 0, usage: null, images, failures: [] }
+  return { calls: 0, okCalls: 0, failedCalls: 0, elapsedMs: 0, usage: null, images, failures: [], retries: 0 }
 }
 
 /** 记一次成功请求：累加耗时与用量 */
@@ -127,6 +129,7 @@ export function logAiTaskUsage(
         failedCalls: stats.failedCalls,
         imageCount: stats.images,
         failures: stats.failures,
+        retries: stats.retries,
       }),
       AI_LOG_DETAIL_MAX,
     ),
@@ -139,27 +142,75 @@ const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五
 const NAME_MAX_CHARS = 12
 /** 描述长度上限：与 TaskModal 的 textarea maxlength 一致 */
 const DESC_MAX_CHARS = 5000
-/** 子任务条数上限：防止模型一次拆出一大堆，弹窗里也没法核对 */
-const SUBTASK_MAX = 20
+/** 子任务条数上限：防止模型一次拆出一大堆，弹窗里也没法核对。
+ *  「每隔 N 分钟一直排到某个时间」这类需求条数可能是几十条（12:00→15:00 每 20 分钟 = 10 条，
+ *  时间跨度更长甚至到 40+ 条），上限给小了会把用户要的条目悄悄截掉。 */
+const SUBTASK_MAX = 60
 /** 子任务名单条上限：比主任务短名宽松一点，要能写清「要做的一件事」 */
 const SUBTASK_NAME_MAX = 24
 
-/** 从模型输出里抠 JSON：兼容 ```json 围栏、前后废话、以及只给一段对象的情况 */
+/** 单次请求的输出额度：结构化抽取要吐「主任务字段 + 几十条子任务」，
+ *  思考型模型还会先花掉一截在 reasoning 上；给少了就会出现「JSON 写到一半被截断」。 */
+const INTENT_MAX_TOKENS = 4000
+/** 第一次答歪后重试用的额度：再给宽一点，把「差一点点没写完」的情况捞回来 */
+const INTENT_RETRY_MAX_TOKENS = 6000
+
+/** 从模型输出里抠 JSON：兼容 ```json 围栏、前后废话、以及只给一段对象的情况。
+ *  细节与「病在哪」的判定见 parseJsonFromModel（返修链路共用同一套逻辑）。 */
 export function extractJson(text: string): unknown {
-  const raw = (text ?? '').trim()
-  if (!raw) return null
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  const body = fenced ? fenced[1] : raw
-  const start = body.indexOf('{')
-  const end = body.lastIndexOf('}')
-  if (start >= 0 && end > start) {
-    try {
-      return JSON.parse(body.slice(start, end + 1))
-    } catch {
-      return null
+  return parseJsonFromModel(text).json
+}
+
+/** 回答里的大括号/中括号是否配平（忽略字符串内的符号）：用来区分「语法错」和「被截断」 */
+function isBalancedJson(text: string): boolean {
+  const stack: string[] = []
+  let inStr = false
+  let esc = false
+  for (const ch of text) {
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') inStr = true
+    else if (ch === '{') stack.push('}')
+    else if (ch === '[') stack.push(']')
+    else if (ch === '}' || ch === ']') {
+      if (stack[stack.length - 1] !== ch) return false
+      stack.pop()
     }
   }
-  return null
+  return !inStr && stack.length === 0
+}
+
+/** 抠 JSON 并给出「病在哪」的可读原因（给返修用）。
+ *  json 非空表示拿到了对象；否则 error 说明为什么用不了，直接写进返修请求里。 */
+export function parseJsonFromModel(text: string): { json: unknown; error: string | null } {
+  const raw = (text ?? '').trim()
+  if (!raw) return { json: null, error: '回答是空的，什么都没返回' }
+  const body = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] ?? raw
+  const start = body.indexOf('{')
+  const end = body.lastIndexOf('}')
+  if (start < 0 || end <= start) {
+    return { json: null, error: '回答里没有完整的 JSON 对象，只有文字说明' }
+  }
+  const slice = body.slice(start, end + 1)
+  if (!isBalancedJson(slice)) {
+    return { json: null, error: '回答写到一半就断了：大括号或中括号没有闭合（多半是被截断）' }
+  }
+  try {
+    return { json: JSON.parse(slice), error: null }
+  } catch (e) {
+    // 尾逗号这类小毛病先自动修一下，修好了就不算失败
+    try {
+      return { json: JSON.parse(slice.replace(/,\s*(?=[}\]])/g, '')), error: null }
+    } catch {
+      /* 修不动，按语法错返修 */
+    }
+    const msg = (e as Error)?.message ?? '语法不合法'
+    return { json: null, error: `JSON 语法不合法：${msg}` }
+  }
 }
 
 /** 字符串字段：非字符串/纯空白 → null（区分「没给」与「给了空串」由调用方处理） */
@@ -342,8 +393,12 @@ function buildSystemPrompt(ctx: SpeechContext, today: string, nowClock: string):
     '    用户说了「子任务」→ 每条 name 必须有（2~20 个汉字，写清一件要做的事）；',
     '    description/start/end/reminder 只有用户说到才填，没说到的一律 null（不要自己补时间、不要补描述）；',
     '    时间口径与主任务完全一致（完整本地时间，过去的时刻顺延到下一次）；子任务不支持重复；',
-    '    用户说了条数（如“三个子任务”）就严格按条数给，没说就按原话里的条目自然拆，最多 20 条；',
+    '    用户说了条数（如“三个子任务”）就严格按条数给，没说就按原话里的条目自然拆，最多 60 条；',
     '    用户明确说“不要子任务／不用拆” → subtasks=[]（空数组表示确定没有）。',
+    '17) 「每隔 N 分钟 / 每小时，从 A 到 B」这类排期（如“每 20 分钟一次，从 12:00 到 15:00”）：',
+    '    把每一次的时刻都算出来、逐条列成子任务（第一条从 A 开始，最后一条不超过 B），不许合并成一条、',
+    '    不许只列前几条，也不许用“……”省略；用户说“提醒”就把每条的 reminder 填成该时刻；',
+    '    条数按算出来的结果给（12:00→15:00 每 20 分钟 = 10 条）。',
     '',
     'name 的示范（原话 → 标题）：',
     '「今晚 9 点吃饭」→「吃饭」；「明天下午三点跟老王过一下方案」→「过方案」；',
@@ -424,6 +479,9 @@ function buildRefinePrompt(base: TaskDraft, transcript: string, ctx: SpeechConte
     ' - 子任务：只有用户这一轮提到「子任务」（新增/删除/改名/改时间）时才动 subtasks，且必须给出「完整的新清单」',
     '   （用户没要求删的旧子任务要原样保留并列出、沿用原来的名字，不要顺手改写；顺序与原来一致）；',
     '   这一轮没提子任务 → subtasks=null，表示原样不动；',
+    ' - 唯一的例外（描述里写着明确要求）：如果用户把要求写进了描述框（里面有「请帮我设置/添加子任务」',
+    '   「每隔 N 分钟提醒」「从 A 到 B」这类明确指令），而当前子任务列表还是空的，就把描述里的要求当成',
+    '   明确指令来执行：按它拆出子任务、把每条的时间/提醒填好（已有子任务就不要再重复添加）；',
     ' - 你无法判断的字段一律返回 null，表示保持原样；确实要清空某个字段时返回空字符串 ""。',
     '',
     '当前表单（JSON）：',
@@ -539,46 +597,85 @@ export function finalizeDraft(intent: RawIntent, ctx: SpeechContext): TaskDraft 
   return draft
 }
 
+/** 返修轮数上限：第一次答歪 → 把「坏掉的原文 + 病在哪」发回去让它修；修完还歪 → 再修一次。 */
+const MAX_REPAIR_ROUNDS = 2
+
+/** 拼返修请求：原提问 + 上次那段坏掉的原文 + 「具体哪里不合法」一起发回去，让它改错题而不是重算。
+ *  原提问必须带上——万一上次的回答是空的或没内容，模型还能照着原题重来；
+ *  带上坏答案则是为了保住已经算好的内容（几十条带时间的子任务重算最容易再翻车）。 */
+function buildRepairParts(brokenText: string, reason: string, baseParts: ContentPart[]): ContentPart[] {
+  const raw = (brokenText ?? '').trim()
+  return [
+    ...baseParts,
+    {
+      type: 'text',
+      text:
+        `你上一次的回答没能被解析成 JSON，具体原因是：${reason}。\n\n` +
+        `上一次的原文如下（原样贴回）：\n"""\n${raw}\n"""\n\n` +
+        '请只修格式：补全缺失的括号、去掉多余的解释文字、修正语法，让它成为一个完整合法的 JSON 对象。\n' +
+        '已经算好的内容（名称、时间、子任务及其提醒时间）不要改动、不要重算、不要增减条目。\n' +
+        '只输出 JSON 本体：不要解释、不要 markdown 代码块。',
+    },
+  ]
+}
+
 /** 调模型抽取语义零件（内部用，失败抛错误由上层提示）。
+ *  答歪了（没有可用 JSON）会进入「返修」：把上次坏掉的原文 + 具体原因发回去让它修，
+ *  最多修 MAX_REPAIR_ROUNDS 轮，仍不行才抛错。每次请求、每次返修都记进 stats，
+ *  用户能在「操作日志」里看到「请求几次、失败几次、返修几轮」。
  *  stats 用于把「这一次操作」的请求次数/耗时/token 累计起来，最后由调用方写一条日志。 */
 async function runIntent(
   creds: CredFields,
   system: string,
   parts: ContentPart[],
-  timeoutMs = 30_000,
+  timeoutMs = 45_000,
   stats?: AiCallStats,
   step = '解析',
 ): Promise<{ intent: RawIntent }> {
   // 没配置 Key 时直接报错、且不计入「请求次数」：根本没有发出去，日志里不该算一次请求
   if (!isAiConfigured(creds)) throw new AiTitleError('未配置 AI Key', 'auth')
-  if (stats) stats.calls += 1
-  const startedAt = Date.now()
-  let res: Awaited<ReturnType<typeof aiChat>>
-  try {
-    res = await aiChat(creds, {
-      system,
-      parts,
-      // 结构化抽取用低温度；预算给够是因为思考型模型会先花在 reasoning 上
-      temperature: 0.1,
-      maxTokens: 1600,
-      timeoutMs,
-    })
-  } catch (e) {
-    recordFail(stats, step, e, Date.now() - startedAt)
-    throw e
-  }
-  recordOk(stats, res.usage, res.elapsedMs)
-  const json = extractJson(res.text)
-  if (!json || typeof json !== 'object') {
-    // 模型答了但没给出可用 JSON：token 已经花掉，按失败记（成功计数要退回去）
+  let brokenText = ''
+  let reason = ''
+  for (let round = 0; round <= MAX_REPAIR_ROUNDS; round += 1) {
+    const repairing = round > 0
+    if (stats) stats.calls += 1
+    const startedAt = Date.now()
+    let res: Awaited<ReturnType<typeof aiChat>>
+    try {
+      res = await aiChat(creds, {
+        system,
+        // 第一轮是正常提问；之后每轮都把「坏掉的原文 + 病在哪」发回去让它修
+        parts: repairing ? buildRepairParts(brokenText, reason, parts) : parts,
+        // 结构化抽取用低温度；返修时降到 0，尽量让它老实按格式写
+        temperature: repairing ? 0 : 0.1,
+        maxTokens: repairing ? INTENT_RETRY_MAX_TOKENS : INTENT_MAX_TOKENS,
+        timeoutMs: repairing ? Math.max(timeoutMs, 60_000) : timeoutMs,
+      })
+    } catch (e) {
+      recordFail(stats, step, e, Date.now() - startedAt)
+      throw e
+    }
+    recordOk(stats, res.usage, res.elapsedMs)
+    const parsed = parseJsonFromModel(res.text)
+    if (parsed.json && typeof parsed.json === 'object') return { intent: parsed.json as RawIntent }
+    brokenText = res.text
+    reason = parsed.error ?? 'JSON 不可用'
+    // 这次请求的 token 已经花掉，但输出不可用：把成功计数退回去，按失败记
     if (stats) {
       stats.okCalls -= 1
       stats.failedCalls += 1
-      stats.failures.push(`${step}：返回内容不可用`)
+      const tail =
+        round < MAX_REPAIR_ROUNDS
+          ? `，已返修第 ${round + 1} 轮`
+          : `，返修 ${MAX_REPAIR_ROUNDS} 轮后仍不可用`
+      stats.failures.push(`${step}：${reason}${tail}`)
+      if (round < MAX_REPAIR_ROUNDS) stats.retries += 1
     }
-    throw new AiTitleError('任务解析失败：模型没有返回可用的 JSON', 'server')
   }
-  return { intent: json as RawIntent }
+  throw new AiTitleError(
+    'AI 连续两次修复都没能给出可用的结果。你原来的内容都保留着，可以再试一次',
+    'server',
+  )
 }
 
 /** 语音新建专用的起名提示词。
@@ -640,7 +737,8 @@ export async function parseTaskFromSpeech(
     creds,
     system,
     [{ type: 'text', text: `用户说：「${text}」` }],
-    30_000,
+    // 解析要吐「主任务 + 几十条子任务」，模型也可能先想一会儿；给足 45 秒再判超时
+    45_000,
     stats,
     '解析',
   )
@@ -676,7 +774,7 @@ export async function refineTaskDraft(
     creds,
     system,
     parts,
-    ctx.images?.length ? 60_000 : 30_000,
+    ctx.images?.length ? 60_000 : 45_000,
     stats,
     '改改',
   )

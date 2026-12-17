@@ -75,6 +75,8 @@ export interface AiTaskLogInfo {
   imageCount: number
   /** 失败原因短语（如「解析：请求超时」），用于区分部分成功 */
   failures: string[]
+  /** 因「回答不是可用 JSON」而额外发起的返修轮数（0 或缺省 = 一次就成） */
+  retries?: number
 }
 
 /** 拼出「AI 解析 / AI 改改」日志的详情文本（纯函数，便于单测）。 */
@@ -87,6 +89,8 @@ export function buildAiTaskLogDetail(info: AiTaskLogInfo): string {
     `模型：${info.model}`,
     `地址：${info.host}`,
     `请求 ${info.calls} 次（成功 ${info.okCalls} / 失败 ${info.failedCalls}）`,
+    // 返修轮数单独亮出来：用户能一眼看出「这次格式不对、模型被返工过几次」
+    info.retries ? `返修 ${info.retries} 轮` : '',
     `耗时 ${seconds}`,
     info.imageCount ? `图片 ${info.imageCount} 张` : '',
     `tokens：${formatAiUsage(info.usage)}`,
